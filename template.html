@@ -11,6 +11,11 @@ canvas#c{display:block;width:100vw;height:100vh}
 #cross{left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:2px;box-shadow:0 -11px 0 -1px #fff,0 11px 0 -1px #fff,-11px 0 0 -1px #fff,11px 0 0 -1px #fff}
 #hit{left:50%;top:50%;transform:translate(-50%,-50%);font-size:34px;opacity:0}
 #hurt{inset:0;box-shadow:inset 0 0 140px 40px #a00;opacity:0}
+#feed{left:14px;top:48px;font-weight:700;font-size:16px}
+#dir{left:50%;top:50%;width:190px;height:190px;margin:-95px;border-radius:50%;border-top:7px solid #e33;opacity:0}
+#board{left:50%;top:56%;transform:translate(-50%,-50%);background:#000a;border-radius:6px;padding:10px 18px;border-collapse:collapse;font-weight:700;min-width:300px}
+#board td,#board th{padding:2px 12px;text-align:right}#board td:first-child,#board th:first-child{text-align:left}
+#board tr.me{color:#ffd23f}
 #banner{top:28%;left:0;right:0;text-align:center;font-size:46px;font-weight:900}
 #menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:#08100ac8;text-align:center;padding:16px}
 #menu h1{margin:0;font-size:50px;letter-spacing:8px}
@@ -29,6 +34,7 @@ button:disabled{opacity:.4}
 <div class="o" id="hurt"></div><div class="o" id="cross"></div><div class="o" id="hit">&#x2715;</div>
 <div class="o" id="top"></div><canvas class="o" id="map" width="150" height="150" aria-label="Map of your team and the zone"></canvas>
 <div class="o" id="hp"></div><div class="o" id="ammo"></div><div class="o" id="banner" aria-live="polite"></div>
+<div class="o" id="dir"></div><div class="o" id="feed" aria-live="polite"></div><table class="o" id="board" hidden></table>
 <div id="menu"><h1>WILDWOOD</h1><div id="load" role="status">Loading the forest...</div>
 <div class="row" id="rules" hidden><button id="mode"></button><button id="size"></button><button id="time"></button></div>
 <div class="row" id="home" hidden><button id="play">Play with bots</button><button id="hostb">Host online game</button><input id="code" maxlength="5" placeholder="CODE" aria-label="Room code"><button id="joinb">Join</button><button id="watch">Watch bots</button></div>
@@ -36,8 +42,8 @@ button:disabled{opacity:.4}
 <div id="lobby" hidden><div>Room code</div><div id="roomcode"></div><div id="roster" aria-live="polite"></div>
 <div class="row"><button id="copy">Copy invite link</button><button id="team">Switch team</button><button id="go">Start match</button><button id="leave">Leave room</button></div></div>
 <div class="row" id="paused" hidden><button id="resume">Resume</button><button id="quit">Quit</button></div>
-<div class="small">WASD move &middot; mouse look &middot; left click shoot &middot; right click aim &middot; Space jump &middot; C crouch (while sprinting: slide) &middot; Shift sprint &middot; Q swap weapon &middot; G grenade &middot; R reload &middot; Esc menu</div>
-<div class="small">Xbox: sticks &middot; RT shoot &middot; LT aim &middot; A jump &middot; B crouch &middot; X reload &middot; Y swap &middot; RB grenade &middot; LS sprint &middot; Menu button pause &middot; d-pad and A in menus</div>
+<div class="small">WASD move &middot; mouse look &middot; left click shoot &middot; right click aim &middot; Space jump &middot; Tab scores &middot; C crouch (while sprinting: slide) &middot; Shift sprint &middot; Q swap weapon &middot; G grenade &middot; R reload &middot; Esc menu</div>
+<div class="small">Xbox: sticks &middot; RT shoot &middot; LT aim &middot; A jump &middot; B crouch &middot; X reload &middot; Y swap &middot; RB grenade &middot; LS sprint &middot; Menu button pause &middot; View button scores &middot; d-pad and A in menus</div>
 <div class="small">Scans and sky from <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a> &middot; soldier by Quaternius (CC0) &middot; three.js, ez-tree, Trystero (MIT) &middot; simulation written in Blood</div>
 <div class="small">Crouch inside a bush to vanish. Gunfire sends birds up and gives you away. Storms cut how far anyone can see.</div></div>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/","@dgreenheck/ez-tree":"https://cdn.jsdelivr.net/npm/@dgreenheck/ez-tree@1.1.0/build/ez-tree.es.js"}}</script>
@@ -445,6 +451,7 @@ function enter() {
   for (const n of nades) n.seen = 0;
   for (const o of soldiers) o.fired = -1000;
   face(); audio(); screen();
+  feed.length = 0; streak = 0; praise = ''; const s = state(); for (let i = 0; i < UNITS; i++) died[i] = s[U0 + i * US + 21];
 }
 function newMatch() { w.init(sp, N, seed, ticksFor(), rules.mode, Math.max(rules.size, ...taken().map(s => s % 6 + 1))); }
 function start(watch = false) { demo = watch; my = 0; roster.clear(); newMatch(); enter(); if (!watch) lock(); }
@@ -602,7 +609,7 @@ addEventListener('mousemove', e => { if (!document.pointerLockElement) return; c
 addEventListener('mousedown', e => { if (!playing || paused) return; if (e.button === 0) { firing = true; clicked = true; } if (e.button === 2) aiming = true; });
 addEventListener('mouseup', e => { if (e.button === 0) firing = false; if (e.button === 2) aiming = false; });
 addEventListener('contextmenu', e => e.preventDefault());
-addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'Escape') pause(); if (playing && !paused && ['Space', 'KeyC'].includes(e.code)) e.preventDefault(); });
+addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'Escape') pause(); if (playing && !paused && ['Space', 'KeyC', 'Tab'].includes(e.code)) e.preventDefault(); });
 addEventListener('keyup', e => keys.delete(e.code));
 addEventListener('blur', () => { keys.clear(); firing = false; aiming = false; });
 
@@ -629,6 +636,44 @@ function tick() {
   if (online) net.step(own);
   else { const inputs = new Float32Array(144); inputs.set(own); sim.step(inputs, demo ? 0 : 1); }
   recoil *= 0.86;
+}
+
+// Kill feed, streaks, damage direction and scoreboard are all read from the match state.
+const died = new Float32Array(UNITS), feed = [];
+let streak = 0, praise = '', praiseAt = 0;
+const nameOf = i => i === my && !demo ? 'You' : `Player ${i + 1}`;
+function report(s, t, mode, size, mine) {
+  for (let i = 0; i < UNITS; i++) {
+    const u = U0 + i * US, deaths = s[u + 21], was = died[i]; died[i] = deaths;
+    if (!playing || deaths <= was || i % 6 >= size) continue;
+    let by = -1; for (let k = 0; k < UNITS; k++) if (k !== i && s[U0 + k * US + 30] === -s[u + 31]) by = k;
+    if (t - s[u + 31] > 90) by = -1; // the zone got them
+    feed.push({text: by < 0 ? `${nameOf(i)} went down` : `${nameOf(by)}  \u25b8  ${nameOf(i)}`, at: performance.now()});
+    if (i === my) streak = 0;
+    else if (by === my && !demo) { praise = ['', 'GOT ONE', 'DOUBLE', 'TRIPLE', 'ON A RAMPAGE', 'UNSTOPPABLE'][Math.min(++streak, 5)]; praiseAt = performance.now(); }
+  }
+  const now = performance.now();
+  while (feed.length && (now - feed[0].at > 5000 || feed.length > 5)) feed.shift();
+  const lines = playing ? feed.map(f => f.text).join('\n') : '';
+  if ($('feed').innerText !== lines) $('feed').innerText = lines;
+
+  const me = U0 + my * US, since = t - s[me + 31];
+  $('dir').style.opacity = mine && s[me + 31] > 0 && since >= 0 && since < 60 ? 1 - since / 60 : 0;
+  // Screen angle of whoever hit you, relative to where you look.
+  $('dir').style.transform = `rotate(${yaw - Math.atan2(-(s[me + 25] - s[me]), -(s[me + 26] - s[me + 2]))}rad)`;
+
+  const pad = [...navigator.getGamepads()].find(Boolean);
+  const show = playing && !paused && (s[6] > 0 || keys.has('Tab') || !!pad?.buttons[8]?.pressed);
+  $('board').hidden = !show;
+  if (!show) return;
+  const rows = [...Array(UNITS).keys()].filter(i => i % 6 < size).sort((a, b) => s[U0 + b * US + 20] - s[U0 + a * US + 20] || s[U0 + a * US + 21] - s[U0 + b * US + 21]);
+  $('board').replaceChildren(...[null, ...rows].map(i => {
+    const tr = document.createElement('tr');
+    if (i === my && !demo) tr.className = 'me';
+    const cells = i === null ? ['Soldier', 'Kills', 'Deaths'] : [mode < 2 ? `${nameOf(i)} (${i < 6 ? 'blue' : 'red'})` : nameOf(i), s[U0 + i * US + 20], s[U0 + i * US + 21]];
+    tr.append(...cells.map(c => Object.assign(document.createElement(i === null ? 'th' : 'td'), {textContent: c})));
+    return tr;
+  }));
 }
 
 const v = new THREE.Vector3(), from = new THREE.Vector3(), v3c = new THREE.Color(), v3b = new THREE.Vector3(), mapg = $('map').getContext('2d');
@@ -754,9 +799,11 @@ function draw() {
   let banner = '';
   if (playing && s[6] > 0) banner = mode === 2 ? (s[22] < 0 ? 'DRAW' : `${who(s[22])} WIN${s[22] === my && !demo ? '' : 'S'}`)
     : mode === 3 ? `${who(best)} WIN${best === my && !demo ? '' : 'S'}` : s[3] > s[4] ? 'BLUE WINS' : s[4] > s[3] ? 'RED WINS' : 'DRAW';
-  else if (mine && !myAlive) banner = mode === 2 ? 'YOU ARE OUT' : 'YOU DIED';
+  else if (mine && !myAlive) banner = mode === 2 ? 'YOU ARE OUT' : `BACK IN ${Math.ceil(Math.max(0, s[me + 12]) / 60)}`;
   else if (mine && !paused && !document.pointerLockElement && !navigator.getGamepads().some(Boolean)) banner = 'CLICK TO AIM';
+  else if (mine && praise && performance.now() - praiseAt < 1600) banner = praise;
   if ($('banner').textContent !== banner) $('banner').textContent = banner;
+  report(s, t, mode, size, mine);
 
   if (mine) {
     mapg.clearRect(0, 0, 150, 150); mapg.save(); mapg.translate(75, 75); mapg.rotate(yaw);

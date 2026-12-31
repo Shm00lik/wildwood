@@ -17,6 +17,7 @@ Open the GitHub Pages address of this repository. To play together, one person p
 | Jump, crouch or slide | Space, C | A, B |
 | Sprint, swap weapon | Shift, Q | LS, Y |
 | Grenade, reload | G, R | RB, X |
+| Scores | hold Tab | View button |
 | Menu | Esc | Menu button |
 
 ## How it works
