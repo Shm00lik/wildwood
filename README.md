@@ -41,7 +41,7 @@ node serve.mjs     # http://127.0.0.1:8765
 
 ## Credits
 
-- Soldier: [SWAT by Quaternius](https://poly.pizza/m/Btfn3G5Xv4), CC0.
+- Soldier: [Grab3D](https://grab3d.com/models/characters/soldier/), CC0. Its authors say it is AI-assisted (generated with Meshy, cleaned up in Blender). Simplified to 25,000 triangles here.
 - Sky, ground, bark, leaves, plants, rocks and weapons: [Poly Haven](https://polyhaven.com), CC0, loaded from their servers.
 - [three.js](https://threejs.org), [ez-tree](https://github.com/dgreenheck/ez-tree) and [Trystero](https://github.com/dmotz/trystero), MIT. The water ripple texture comes from the three.js examples.
 

@@ -44,7 +44,7 @@ button:disabled{opacity:.4}
 <div class="row" id="paused" hidden><button id="resume">Resume</button><button id="quit">Quit</button></div>
 <div class="small">WASD move &middot; mouse look &middot; left click shoot &middot; right click aim &middot; Space jump &middot; Tab scores &middot; C crouch (while sprinting: slide) &middot; Shift sprint &middot; Q swap weapon &middot; G grenade &middot; R reload &middot; Esc menu</div>
 <div class="small">Xbox: sticks &middot; RT shoot &middot; LT aim &middot; A jump &middot; B crouch &middot; X reload &middot; Y swap &middot; RB grenade &middot; LS sprint &middot; Menu button pause &middot; View button scores &middot; d-pad and A in menus</div>
-<div class="small">Scans and sky from <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a> &middot; soldier by Quaternius (CC0) &middot; three.js, ez-tree, Trystero (MIT) &middot; simulation written in Blood</div>
+<div class="small">Scans and sky from <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a> &middot; soldier from Grab3D (CC0, AI-assisted) &middot; three.js, ez-tree, Trystero (MIT) &middot; simulation written in Blood</div>
 <div class="small">Crouch inside a bush to vanish. Gunfire sends birds up and gives you away. Storms cut how far anyone can see.</div></div>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/","@dgreenheck/ez-tree":"https://cdn.jsdelivr.net/npm/@dgreenheck/ez-tree@1.1.0/build/ez-tree.es.js"}}</script>
 <script type="module">
@@ -314,64 +314,98 @@ const guns = [fit(rifle, 1.1), fit(pistol, 0.22)]; guns.forEach(g => cam.add(g))
 const flash = new THREE.PointLight('#ffb45a', 0, 10); flash.position.set(0.16, -0.11, -1.1); cam.add(flash);
 const spark = new THREE.Mesh(new THREE.SphereGeometry(0.03, 8, 6), new THREE.MeshBasicMaterial({color: new THREE.Color(14, 7, 2)})); cam.add(spark);
 
-// Disruptive camouflage drawn in the shader: the model has flat colours and no texture.
-function camo(material, shades) {
-  const u = {value: shades.map(c => new THREE.Color(c))};
-  material.onBeforeCompile = sh => {
-    sh.uniforms.shades = u;
-    sh.vertexShader = 'varying vec3 vRest;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vRest = position;');
-    sh.fragmentShader = `uniform vec3 shades[3]; varying vec3 vRest;
-      float h(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
-      float n(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-        return mix(mix(mix(h(i), h(i + vec3(1,0,0)), f.x), mix(h(i + vec3(0,1,0)), h(i + vec3(1,1,0)), f.x), f.y),
-                   mix(mix(h(i + vec3(0,0,1)), h(i + vec3(1,0,1)), f.x), mix(h(i + vec3(0,1,1)), h(i + vec3(1,1,1)), f.x), f.y), f.z); }
-      ` + sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
-      vec3 q = vRest * size;
-      float a = n(q) + n(q * 2.7) * 0.4, b = n(q + 31.0) + n(q * 3.1) * 0.4;
-      diffuseColor.rgb = a > 0.82 ? shades[0] : b > 0.78 ? shades[1] : shades[2];
-      diffuseColor.rgb *= 0.85 + n(q * 14.0) * 0.3;`);
-  };
-  material.customProgramCacheKey = () => 'camo';
-  return u;
+// The model has only walk and run clips. Legs blend those; arms, crouching and falling are posed here.
+const TONES = {blue: '#aebcd8', red: '#e8bc94'};
+const clips = Object.fromEntries(soldierGlb.animations.map(c => [c.name, {length: c.duration,
+  tracks: c.tracks.filter(k => !k.name.endsWith('.scale') && (!k.name.endsWith('.position') || k.name.startsWith('Hips')))
+    .map(k => ({bone: k.name.split('.')[0], turn: k.name.endsWith('.quaternion'), at: k.createInterpolant()}))}]));
+const BONES = ['Hips', 'Spine', 'Spine01', 'Spine02', 'neck', 'Head', ...['Left', 'Right'].flatMap(x => ['Shoulder', 'Arm', 'ForeArm', 'Hand', 'UpLeg', 'Leg', 'Foot', 'ToeBase'].map(n => x + n))];
+const q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion(), axis = new THREE.Vector3();
+// Rotate a bone about a direction given in the world, whatever its own axes are.
+function turn(bone, about, angle) {
+  if (!angle) return;
+  bone.parent.getWorldQuaternion(q1); q2.setFromAxisAngle(about, angle);
+  bone.quaternion.premultiply(q1).premultiply(q2).premultiply(q1.invert()); bone.updateWorldMatrix(false, true);
 }
-const TONES = {blue: ['#1d2630', '#4a6076', '#394656'], red: ['#3a1f17', '#8a6a45', '#63503a']};
-// Scale the pattern from the model's own units to about 10 cm patches.
-const rest = new THREE.Box3(); soldierGlb.scene.traverse(o => { if (o.isMesh) { o.geometry.computeBoundingBox(); rest.union(o.geometry.boundingBox); } });
-const camoScale = (11 * 1.8 / Math.max(...rest.getSize(new THREE.Vector3()).toArray())).toFixed(3);
+const pa = new THREE.Vector3(), pb = new THREE.Vector3(), pc = new THREE.Vector3(), to = new THREE.Vector3(), now3 = new THREE.Vector3(), pole = new THREE.Vector3();
+function aimBone(bone, child, target) {
+  bone.getWorldPosition(pa); child.getWorldPosition(pb);
+  now3.copy(pb).sub(pa).normalize(); to.copy(target).sub(pa).normalize();
+  q2.setFromUnitVectors(now3, to); bone.parent.getWorldQuaternion(q1);
+  bone.quaternion.premultiply(q1).premultiply(q2).premultiply(q1.invert()); bone.updateWorldMatrix(false, true);
+}
+// Two-bone reach: put the hand on the target with the elbow bent towards the pole.
+function reach(upper, lower, hand, target, towards) {
+  upper.getWorldPosition(pa); lower.getWorldPosition(pb); hand.getWorldPosition(pc);
+  const a = pa.distanceTo(pb), b = pb.distanceTo(pc);
+  axis.copy(target).sub(pa); const d = Math.min(Math.max(axis.length(), 0.05), a + b - 0.001); axis.normalize();
+  pole.copy(towards).addScaledVector(axis, -towards.dot(axis)).normalize();
+  const along = (a * a + d * d - b * b) / (2 * d), out = Math.sqrt(Math.max(0, a * a - along * along));
+  const elbow = axis.clone().multiplyScalar(along).addScaledVector(pole, out).add(pa);
+  aimBone(upper, lower, elbow); aimBone(lower, hand, target);
+}
 const soldiers = [...Array(UNITS)].map(() => {
-  const root = new THREE.Group(), body = clone(soldierGlb.scene), skins = []; root.add(body); scene.add(root);
-  body.traverse(o => { if (!o.isMesh) return; o.castShadow = true; o.frustumCulled = false; o.material = o.material.clone(); o.material.metalness = 0; o.material.roughness = 0.9;
-    if (o.material.name === 'Swat') { const u = camo(o.material, TONES.blue); skins.push(u); const compile = o.material.onBeforeCompile; o.material.onBeforeCompile = sh => { compile(sh); sh.fragmentShader = sh.fragmentShader.replace('vRest * size', `vRest * ${camoScale}`); }; } });
+  const root = new THREE.Group(), lean = new THREE.Group(), body = clone(soldierGlb.scene), skins = []; lean.add(body); root.add(lean); scene.add(root);
+  body.traverse(o => { if (!o.isMesh) return; o.castShadow = true; o.frustumCulled = false; o.material = o.material.clone(); o.material.metalness = 0; skins.push(o.material); });
   body.updateMatrixWorld(true);
   const height = new THREE.Box3().setFromObject(body, true).getSize(new THREE.Vector3()).y;
-  body.scale.multiplyScalar(1.82 / height); body.rotation.y = Math.PI;
+  body.scale.multiplyScalar(1.8 / height); body.rotation.y = Math.PI;
+  const bones = Object.fromEntries(BONES.map(n => [n, body.getObjectByName(n)]).filter(e => e[1]));
+  const rest = Object.values(bones).map(b => ({b, q: b.quaternion.clone(), p: b.position.clone()}));
   const tag = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.16, 4), new THREE.MeshBasicMaterial({color: '#4aa8ff'})); tag.rotation.x = Math.PI; tag.position.y = 2.15; root.add(tag);
   const held = fit(rifle, 0.95); root.add(held);
-  const mixer = new THREE.AnimationMixer(body), acts = {};
-  for (const clip of soldierGlb.animations) acts[clip.name.split('|').pop()] = mixer.clipAction(clip);
-  acts.Death.setLoop(THREE.LoopOnce); acts.Death.clampWhenFinished = true;
-  const hand = body.getObjectByName('WristR') ?? body.getObjectByName('Wrist.R');
-  const head = body.getObjectByName('Head');
-  return {root, body, hand, head, mixer, acts, held, skins, tag, clip: null, x: 0, z: 0, mx: 0, mz: 0, fired: -1000};
+  return {root, lean, body, bones, rest, held, skins, tag, phase: 0, walk: 0, run: 0, crouch: 0, fall: 0, hips: 0, x: 0, z: 0, mx: 0, mz: 0, fired: -1000};
 });
-function pose(o, name) {
-  if (o.clip === name) return;
-  const next = o.acts[name].reset().play();
-  if (o.clip) next.crossFadeFrom(o.acts[o.clip], 0.15);
-  o.clip = name;
+const AXIS_Y = new THREE.Vector3(0, 1, 0), right = new THREE.Vector3(), fwd = new THREE.Vector3(), grip = new THREE.Vector3(), fore = new THREE.Vector3(), elbowOut = new THREE.Vector3(), samplePos = new THREE.Vector3();
+function blend(o, clip, weight) {
+  if (weight < 0.01) return;
+  const at = (o.phase % 1) * clip.length;
+  for (const k of clip.tracks) {
+    const bone = o.bones[k.bone]; if (!bone) continue;
+    const v = k.at.evaluate(at);
+    if (k.turn) bone.quaternion.slerp(q1.fromArray(v), weight);
+    else bone.position.y += (v[1] - bone.position.y) * weight;
+  }
 }
-// Picks the clip from what the soldier is doing; the direction comes from how it actually moved.
+// What the soldier is doing comes from the match state; the direction from how it actually moved.
 function animate(o, u, s, t, dt) {
-  const alive = s[u + 5] > 0, speed = s[u + 19], yawNow = s[u + 3];
+  const alive = s[u + 5] > 0, speed = s[u + 19], yawNow = s[u + 3], stance = s[u + 18], B = o.bones;
   o.mx += (s[u] - o.x - o.mx) * 0.3; o.mz += (s[u + 2] - o.z - o.mz) * 0.3; o.x = s[u]; o.z = s[u + 2];
   const ahead = -Math.sin(yawNow) * o.mx - Math.cos(yawNow) * o.mz, side = Math.cos(yawNow) * o.mx - Math.sin(yawNow) * o.mz;
-  const firing = s[u + 13] > 0 && t - s[u + 13] >= 0 && t - s[u + 13] < 45;
-  pose(o, !alive ? 'Death' : speed < 0.3 ? (firing ? 'Idle_Gun_Shoot' : 'Idle_Gun_Pointing')
-    : Math.abs(side) > Math.abs(ahead) ? (side > 0 ? 'Run_Right' : 'Run_Left') : ahead < 0 ? 'Run_Back' : speed < 2.5 ? 'Walk' : firing ? 'Run_Shoot' : 'Run');
-  o.mixer.update(dt);
-  o.head.scale.setScalar(0.84);
+  const ease = Math.min(1, dt * 9), moving = alive && speed > 0.3 && stance !== 2, fast = THREE.MathUtils.clamp((speed - 2) / 2.5, 0, 1);
+  o.walk += ((moving ? 1 - fast : 0) - o.walk) * ease; o.run += ((moving ? fast : 0) - o.run) * ease;
+  o.crouch += ((alive && stance ? 1 : 0) - o.crouch) * ease; o.fall = alive ? 0 : Math.min(1, o.fall + dt * 2.2);
+  // Feet point where they travel; moving backwards plays the stride in reverse.
+  const back = ahead < -Math.abs(side) * 0.5, heading = moving ? Math.atan2(back ? -side : side, Math.abs(ahead) + 1e-6) : 0;
+  o.hips += (THREE.MathUtils.clamp(heading, -1.1, 1.1) - o.hips) * ease;
+  o.phase = (o.phase + dt * (back ? -1 : 1) * Math.min(2.2, 0.55 + speed * 0.22) + 100) % 1;
+
+  for (const r of o.rest) { r.b.quaternion.copy(r.q); r.b.position.copy(r.p); }
+  blend(o, clips.walk, o.walk); blend(o, clips.run, o.run / Math.max(0.01, 1 - o.walk));
+  // Death: tip over backwards around the feet.
+  const drop = o.fall * o.fall;
+  o.lean.rotation.x = drop * 1.5; o.lean.position.y = drop * 0.16;
+  o.root.updateMatrixWorld(true);
+  right.set(1, 0, 0).applyQuaternion(o.root.quaternion); fwd.set(0, 0, -1).applyQuaternion(o.root.quaternion);
+  turn(B.Hips, AXIS_Y, -o.hips); turn(B.Spine, AXIS_Y, o.hips);
+  const c = o.crouch;
+  if (c > 0.01) {
+    B.Hips.position.y -= 38 * c;
+    B.Hips.updateWorldMatrix(false, true);
+    turn(B.LeftUpLeg, right, 1.35 * c); turn(B.LeftLeg, right, -1.9 * c); turn(B.RightUpLeg, right, 0.45 * c); turn(B.RightLeg, right, -1.6 * c);
+    turn(B.Spine, right, (stance === 2 ? 0.35 : -0.2) * c);
+  }
   o.held.visible = alive;
-  if (alive) { o.root.updateMatrixWorld(true); o.hand.getWorldPosition(o.held.position); o.root.worldToLocal(o.held.position); o.held.position.z -= 0.18; o.held.position.y += 0.04; }
+  if (!alive) { turn(B.LeftArm, fwd, -0.5 * drop); turn(B.RightArm, fwd, 0.5 * drop); return; }
+  // Rifle at the shoulder, both hands on it.
+  const pitch = THREE.MathUtils.clamp(s[u + 4], -0.9, 0.9), age = t - s[u + 13], kick = s[u + 13] > 0 && age >= 0 && age < 8 ? 1 - age / 8 : 0;
+  turn(B.Spine01, right, pitch * 0.45);
+  const chest = o.root.worldToLocal(B.neck.getWorldPosition(samplePos));
+  o.held.position.set(chest.x + 0.11, chest.y - 0.11 + Math.sin(pitch) * 0.12, chest.z - 0.27 + kick * 0.05); o.held.rotation.x = pitch;
+  o.held.updateMatrixWorld(true);
+  o.held.localToWorld(grip.set(0.02, -0.06, 0.2)); o.held.localToWorld(fore.set(-0.01, -0.04, -0.14));
+  reach(B.RightArm, B.RightForeArm, B.RightHand, grip, elbowOut.copy(right).addScaledVector(AXIS_Y, -0.9));
+  reach(B.LeftArm, B.LeftForeArm, B.LeftHand, fore, elbowOut.copy(right).negate().addScaledVector(AXIS_Y, -1.4));
 }
 const tracers = [...Array(UNITS)].map(() => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
   new THREE.LineBasicMaterial({color: new THREE.Color(6, 4, 1.5), transparent: true})); l.frustumCulled = false; scene.add(l); return l; });
@@ -688,13 +722,12 @@ function draw() {
   scene.backgroundIntensity = 1 - storm * 0.65; sun.intensity = 3.2 - storm * 2.5; R.toneMappingExposure = 1.08 - storm * 0.2;
 
   soldiers.forEach((o, i) => {
-    const u = U0 + i * US, alive = s[u + 5] > 0, stance = s[u + 18];
+    const u = U0 + i * US;
     o.root.visible = inMatch(i) && (!playing || demo || i !== my);
     o.tag.visible = playing && friend(i);
     const tone = !playing || demo ? (i < 6 ? 'blue' : 'red') : friend(i) ? 'blue' : 'red';
-    if (o.tone !== tone) { o.tone = tone; for (const u of o.skins) u.value.forEach((c, k) => c.set(TONES[tone][k])); }
+    if (o.tone !== tone) { o.tone = tone; for (const m of o.skins) m.color.set(TONES[tone]); }
     o.root.position.set(s[u], s[u + 1], s[u + 2]); o.root.rotation.set(0, s[u + 3], 0);
-    o.root.scale.y = stance && alive ? 0.72 : 1;
     if (o.root.visible) animate(o, u, s, t, dt);
     const shot = s[u + 13], age = t - shot, tr = tracers[i], mine = i === my && !demo;
     tr.visible = inMatch(i) && age >= 0 && age < 4;
