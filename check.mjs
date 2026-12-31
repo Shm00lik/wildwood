@@ -22,19 +22,21 @@ function onMap(s, t) {
 }
 for (const [mode, name] of ['deathmatch', 'zone', 'royale', 'free for all'].entries()) {
   const a = await sim(7, 14400, mode, 6), b = await sim(7, 14400, mode, 6);
-  let kills = 0, won = -1;
+  let kills = 0, won = -1, held = 0;
   const t0 = performance.now();
   for (let t = 0; t < 12000; t++) {
     a.step(); b.step();
     const s = a.view();
     onMap(s, t);
     kills = Math.max(kills, [...Array(12)].reduce((n, _, i) => n + s[52 + i * 32], 0));
+    if (s[14] > 0) held++;
     if (mode === 2 && s[6] > 0) { won = s[22]; break; }
   }
   assert.deepStrictEqual(a.view(), b.view());
   assert(a.view().every(Number.isFinite));
   assert(kills > 3, `${name}: nobody fights`);
-  if (mode === 2) assert(won >= 0, 'royale needs a winner');
+  if (mode === 1) assert(held > 4000, 'bots ignore the zone');
+  if (mode === 2) assert(won >= 0 && a.view()[0] > 3600 && a.view()[0] < 11000, 'royale needs a winner, neither at once nor never');
   console.log(name, 'kills', kills, 'score', a.view()[3], '-', a.view()[4], mode === 2 ? `winner ${won}` : '', 'us/tick', ((performance.now() - t0) * 500 / a.view()[0]).toFixed(0));
 }
 // Two humans with scripted inputs; a late joiner copies the state and replays the same inputs.

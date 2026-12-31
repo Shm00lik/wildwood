@@ -137,7 +137,13 @@ fn plant_forest(mut s: [f32]) {
 
 fn move_zone(mut s: [f32]) {
     s[12] = rand(mut s) * 48.0 - 24.0
-    s[13] = rand(mut s) * 40.0 - 20.0
+    // Near the middle line, so neither team gets there far ahead of the other.
+    s[13] = rand(mut s) * 20.0 - 10.0
+    // Keep the zone on dry ground: nobody enjoys holding a stream bed.
+    let off: f32 = s[13] - stream_z(s[12])
+    if std.f32.abs(off) < 6.0 {
+        s[13] = stream_z(s[12]) + (if off < 0.0 { -7.0 } else { 7.0 })
+    }
     s[14] = 0.0
 }
 
@@ -149,13 +155,54 @@ fn playing(s: [f32], i: u64) -> bool {
     (i % 6).to_f32() < s[19]
 }
 
+// How safe a spot is for soldier i: metres to the nearest living enemy, with a bonus if none can see it.
+fn clearance(s: [f32], i: u64, x: f32, z: f32) -> f32 {
+    let best: f32 = 1000.0
+    let oy: f32 = ground(s, x, z) + 1.62
+    for j in 0..UNITS {
+        let v: u64 = U0 + j * US
+        if j == i || !playing(s, j) || s[v + 5] <= 0.0 {
+            continue
+        }
+        let dx: f32 = s[v] - x
+        let dz: f32 = s[v + 2] - z
+        let d: f32 = len(dx, dz)
+        let dy: f32 = eye(s, v) - oy
+        let line: f32 = std.f32.sqrt(d * d + dy * dy)
+        let covered: bool = reach(s, x, oy, z, dx / line, dy / line, dz / line, line) < line - 0.4
+        best = std.num.min(best, if covered { d + 25.0 } else { d })
+    }
+    best
+}
+
+// Free for all respawns at the safest of a few random places, not where you just died.
+fn respawn_solo(mut s: [f32], i: u64) {
+    let u: u64 = U0 + i * US
+    let far: f32 = -1.0
+    for _ in 0..8 {
+        let x: f32 = rand(mut s) * 80.0 - 40.0
+        let z: f32 = rand(mut s) * 80.0 - 40.0
+        let room: f32 = clearance(s, i, x, z)
+        if room > far && ground(s, x, z) > WATER + 0.2 {
+            far = room
+            s[u] = x
+            s[u + 2] = z
+        }
+    }
+    s[u + 3] = std.f32.atan2(s[u], s[u + 2])
+}
+
 fn spawn(mut s: [f32], i: u64) {
     let u: u64 = U0 + i * US
-    if solo(s) {
+    if solo(s) && s[0] > 0.0 {
+        respawn_solo(mut s, i)
+    } else if solo(s) {
         let a: f32 = (i % 6).to_f32() / s[19] * PI * 2.0 + (i / 6).to_f32() * PI / s[19] + rand(mut s) * 0.3
-        s[u] = std.f32.cos(a) * 36.0
-        s[u + 2] = std.f32.sin(a) * 36.0
-        s[u + 3] = std.f32.atan2(s[u], s[u + 2])
+        // Royale starts out at the rim, facing away from each other.
+        let ring: f32 = if s[15] == 2.0 { 43.0 } else { 36.0 }
+        s[u] = std.f32.cos(a) * ring
+        s[u + 2] = std.f32.sin(a) * ring
+        s[u + 3] = std.f32.atan2(s[u], s[u + 2]) + (if s[15] == 2.0 { PI } else { 0.0 })
     } else {
         let side: f32 = if s[u + 6] == 0.0 { 1.0 } else { -1.0 }
         s[u] = rand(mut s) * 40.0 - 20.0
@@ -359,7 +406,7 @@ fn shoot(mut s: [f32], i: u64, spread: f32, human: bool) {
     noise_at(mut s, ox, oz, s[u + 6])
     if victim < UNITS {
         let body: f32 = if pistol { 22.0 } else { 62.0 }
-        let scale: f32 = if human { 1.0 } else { 0.5 }
+        let scale: f32 = if human { 1.0 } else { 0.55 }
         damage(mut s, i, victim, (if head { body * 2.5 } else { body }) * scale)
     }
 }
@@ -464,6 +511,9 @@ fn walk(mut s: [f32], u: u64, mx: f32, mz: f32) {
             }
         }
     }
+    // Pushing out of a trunk near the edge must not push off the map.
+    x = std.num.clamp(x, -HALF, HALF)
+    z = std.num.clamp(z, -HALF, HALF)
     s[u + 19] = len(x - s[u], z - s[u + 2]) * 60.0
     s[u] = x
     s[u + 2] = z
@@ -482,9 +532,15 @@ fn settle(mut s: [f32], u: u64) {
     }
 }
 
-fn bot(mut s: [f32], i: u64) {
+fn bot(mut s: [f32], i: u64, humans: u32) {
     let u: u64 = U0 + i * US
-    let sight: f32 = 55.0 - s[11] * 35.0
+    let royal: bool = s[15] == 2.0
+    let hurt: bool = s[u + 31] > 0.0 && s[0] - s[u + 31] < 240.0
+    // Each place in a squad has its own skill, 0 (sloppy) to 1 (sharp), the same on both sides.
+    let skill: f32 = (i % 6).to_f32() / 5.0
+    // Royale bots keep to themselves until someone is close or shoots them, above all in the first 15 seconds.
+    let view: f32 = 55.0 - s[11] * 35.0
+    let near: f32 = if s[0] < 900.0 { 8.0 } else { 18.0 }
     let best: f32 = 100000.0
     let target: u64 = UNITS
     for j in 0..UNITS {
@@ -496,6 +552,9 @@ fn bot(mut s: [f32], i: u64) {
         let dz: f32 = s[v + 2] - s[u + 2]
         let d: f32 = len(dx, dz)
         let facing: f32 = (-std.f32.sin(s[u + 3]) * dx - std.f32.cos(s[u + 3]) * dz) / d
+        // Among themselves royale bots only notice close range; a person is seen like in any other mode.
+        let person: bool = (humans >> j.to_u32()) & 1 == 1
+        let sight: f32 = if royal && !hurt && !(person && s[0] >= 900.0) { std.num.min(view, near) } else { view }
         if d >= best || d > sight || facing < 0.2 && d > 8.0 && s[u + 27] <= 0.0 || d > 6.0 && hidden(s, v) {
             continue
         }
@@ -513,10 +572,38 @@ fn bot(mut s: [f32], i: u64) {
         s[u + 26] = s[U0 + target * US + 2]
         s[u + 27] = 360.0
     }
-    // Where to head: the last contact, else the zone, else deep into enemy ground.
-    let outside: bool = s[15] == 2.0 && len(s[u] - s[12], s[u + 2] - s[13]) > s[20] - 3.0
-    let gx: f32 = if outside { s[12] } else if s[u + 27] > 0.0 { s[u + 25] } else if s[15] == 1.0 || solo(s) { s[12] } else { ((i % 6).to_f32() - 2.5) * 7.0 }
-    let gz: f32 = if outside { s[13] } else if s[u + 27] > 0.0 { s[u + 26] } else if s[15] == 1.0 || solo(s) { s[13] } else if s[u + 6] == 0.0 { -34.0 } else { 34.0 }
+    // Where to head: inside the circle, the zone, the last contact, or else a patrol point that keeps changing.
+    let outside: bool = royal && len(s[u] - s[12], s[u + 2] - s[13]) > s[20] - 3.0
+    // Four of each squad fight over the zone; the other two hunt.
+    let holder: bool = s[15] == 1.0 && i % 6 >= 2
+    let chase: bool = s[u + 27] > 0.0 && (!royal || hurt || s[0] > 900.0 && len(s[u] - s[u + 25], s[u + 2] - s[u + 26]) < 14.0)
+    let leg: f32 = std.f32.floor((s[0] + i.to_f32() * 97.0) / 420.0)
+    let px: f32 = hash(i.to_f32(), leg, s[10]) - 0.5
+    let pz: f32 = hash(leg, i.to_f32(), s[10] + 5.0) - 0.5
+    let gx: f32 = px * 70.0
+    let gz: f32 = (if s[u + 6] == 0.0 { -1.0 } else { 1.0 }) * (pz * 44.0 + 12.0)
+    if s[15] == 3.0 {
+        gz = pz * 70.0
+    }
+    if royal {
+        // Each bot prowls its own slice of the circle's edge until the circle squeezes them together.
+        let a: f32 = (i % 6).to_f32() / s[19] * PI * 2.0 + (i / 6).to_f32() * PI / s[19] + leg * 0.5 + px * 0.5
+        let ring: f32 = std.num.min(s[20], 50.0) * (0.75 + pz * 0.3)
+        gx = std.num.clamp(s[12] * 0.5 + std.f32.cos(a) * ring, -44.0, 44.0)
+        gz = std.num.clamp(s[13] * 0.5 + std.f32.sin(a) * ring, -44.0, 44.0)
+    }
+    if chase {
+        gx = s[u + 25]
+        gz = s[u + 26]
+    }
+    if holder && (!chase || len(gx - s[12], gz - s[13]) > 9.0) {
+        gx = s[12] + std.f32.cos(i.to_f32() * 2.4) * 2.5
+        gz = s[13] + std.f32.sin(i.to_f32() * 2.4) * 2.5
+    }
+    if outside {
+        gx = s[12]
+        gz = s[13]
+    }
     s[u + 27] -= 1.0
     let dx: f32 = gx - s[u]
     let dz: f32 = gz - s[u + 2]
@@ -524,7 +611,12 @@ fn bot(mut s: [f32], i: u64) {
     if d < 2.0 {
         s[u + 27] = 0.0
     }
-    let want: f32 = std.f32.atan2(-dx, -dz)
+    // Waiting at a point: look around.
+    let want: f32 = if !seen && d < 2.0 { s[u + 3] + 0.03 } else { std.f32.atan2(-dx, -dz) }
+    // Under fire, face the shooter even while running for the zone.
+    if seen {
+        want = std.f32.atan2(s[u] - s[u + 25], s[u + 2] - s[u + 26])
+    }
     let turn: f32 = want - s[u + 3]
     turn -= std.f32.floor((turn + PI) / (PI * 2.0)) * PI * 2.0
     s[u + 3] += std.num.clamp(turn, -0.07, 0.07)
@@ -536,31 +628,45 @@ fn bot(mut s: [f32], i: u64) {
     let fz: f32 = dz / d
     // Each bot takes its own flank on the way in; in a firefight it circles and ducks.
     let flank: f32 = if !seen && d > 14.0 { (i % 3).to_f32() - 1.0 } else { 0.0 }
-    let ahead: f32 = if !seen || d > 22.0 { 1.0 } else { 0.0 }
+    let ahead: f32 = if !seen && d > 1.0 || d > 22.0 || (holder || outside) && d > 3.0 { 1.0 } else { 0.0 }
     let circle: f32 = if seen { side * 0.55 } else { flank * 0.6 }
     s[u + 18] = if seen && std.f32.sin(s[0] * 0.02 + i.to_f32() * 2.0) > 0.45 { 1.0 } else { 0.0 }
     let pace: f32 = if s[u + 18] == 1.0 { 0.03 } else { 0.062 }
-    walk(mut s, u, (fx * ahead - fz * circle) * pace, (fz * ahead + fx * circle) * pace)
+    // Don't stand and fight in the stream: drift to the nearer bank.
+    let bank: f32 = if seen && s[u + 1] < WATER + 0.05 { if s[u + 2] < stream_z(s[u]) { -0.8 } else { 0.8 } } else { 0.0 }
+    walk(mut s, u, (fx * ahead - fz * circle) * pace, (fz * ahead + fx * circle + bank) * pace)
     // Blocked by a trunk: sidestep around it.
     if s[u + 19] < 1.2 && ahead > 0.0 {
         walk(mut s, u, -fz * side * 0.06, fx * side * 0.06)
+        // Still wedged: try the other way round.
+        if s[u + 19] < 1.2 {
+            s[u + 23] = -side
+        }
     }
     if !seen {
         s[u + 22] = 0.0
+        // Top up between fights.
+        if s[u + 11] <= 0.0 && s[u + 8] < 3.0 && s[u + 7] == 0.0 {
+            s[u + 11] = 140.0
+        }
         // Flush a lost target out of cover.
         if s[u + 27] > 250.0 && d > 8.0 && d < 22.0 && std.f32.abs(turn) < 0.1 && rand(mut s) < 0.006 {
             s[u + 4] = 0.35
-            throw_nade(mut s, i)
+            // Not into a trunk or bank right in front, or it comes straight back.
+            if reach(s, s[u], eye(s, u), s[u + 2], -std.f32.sin(s[u + 3]), 0.15, -std.f32.cos(s[u + 3]), 9.0) >= 9.0 {
+                throw_nade(mut s, i)
+            }
         }
         return
     }
     let v: u64 = U0 + target * US
-    s[u + 4] = std.f32.atan2(eye(s, v) - 0.4 - eye(s, u), d)
-    s[u + 7] = if d < 14.0 { 1.0 } else { 0.0 }
+    let range: f32 = len(s[v] - s[u], s[v + 2] - s[u + 2])
+    s[u + 4] = std.f32.atan2(eye(s, v) - 0.4 - eye(s, u), range)
+    s[u + 7] = if range < 14.0 { 1.0 } else { 0.0 }
     s[u + 22] += 1.0
     let ammo: f32 = if s[u + 7] == 1.0 { s[u + 9] } else { s[u + 8] }
-    if s[u + 22] > 38.0 && s[u + 10] <= 0.0 && s[u + 11] <= 0.0 && ammo > 0.0 && std.f32.abs(turn) < 0.2 {
-        shoot(mut s, i, 0.05 + d * 0.0009 + s[11] * 0.02, false)
+    if s[u + 22] > 46.0 - skill * 26.0 && s[u + 10] <= 0.0 && s[u + 11] <= 0.0 && ammo > 0.0 && std.f32.abs(turn) < 0.2 {
+        shoot(mut s, i, (0.05 + range * 0.0009 + s[11] * 0.02) * (1.35 - skill * 0.75), false)
     }
 }
 
@@ -636,13 +742,16 @@ fn zone_score(mut s: [f32]) {
 
 // Battle royale: the safe circle closes, and the last one standing takes the match.
 fn royale(mut s: [f32]) {
-    s[20] = std.num.max(6.0, 64.0 - std.num.max(0.0, s[0] - 900.0) * 0.008)
+    // It closes all the way, so two survivors cannot wait each other out.
+    s[20] = std.num.max(0.0, 64.0 - std.num.max(0.0, s[0] - 1200.0) * 0.009)
     let alive: f32 = 0.0
     let last: f32 = -1.0
     for i in 0..UNITS {
         let u: u64 = U0 + i * US
-        if s[u + 5] > 0.0 && len(s[u] - s[12], s[u + 2] - s[13]) > s[20] {
-            s[u + 5] = std.num.max(0.0, s[u + 5] - 0.07)
+        let over: f32 = len(s[u] - s[12], s[u + 2] - s[13]) - s[20]
+        if s[u + 5] > 0.0 && over > 0.0 {
+            // Further out hurts a little more, which also settles who falls last.
+            s[u + 5] = std.num.max(0.0, s[u + 5] - 0.07 - over * 0.001)
             if s[u + 5] == 0.0 {
                 s[u + 21] += 1.0
             }
@@ -688,6 +797,10 @@ pub fn step(mut s: [f32], input: [f32], humans: u32) {
             }
             continue
         }
+        // Five seconds without a hit and wounds close, except outside the royale circle.
+        if s[0] - s[u + 31] > 300.0 && (s[15] != 2.0 || len(s[u] - s[12], s[u + 2] - s[13]) <= s[20]) {
+            s[u + 5] = std.num.min(100.0, s[u + 5] + 0.1)
+        }
         s[u + 10] -= 1.0
         let ammo: f32 = if s[u + 7] == 1.0 { s[u + 9] } else { s[u + 8] }
         if s[u + 11] > 0.0 {
@@ -705,7 +818,7 @@ pub fn step(mut s: [f32], input: [f32], humans: u32) {
         if (humans >> i.to_u32()) & 1 == 1 {
             player(mut s, input, i)
         } else {
-            bot(mut s, i)
+            bot(mut s, i, humans)
         }
         settle(mut s, u)
     }

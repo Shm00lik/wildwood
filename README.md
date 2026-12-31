@@ -20,6 +20,8 @@ Open the GitHub Pages address of this repository. To play together, one person p
 | Scores | hold Tab | View button |
 | Menu | Esc | Menu button |
 
+Headshots do two and a half times the damage. Five seconds without being hit starts healing you, except outside the battle royale circle, which closes until only one is left.
+
 ## How it works
 
 - `main.blood`: the whole match as one flat array of numbers, advanced 60 times a second. The same inputs always give the same result.

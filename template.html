@@ -52,6 +52,7 @@ import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
 import {clone} from 'three/addons/utils/SkeletonUtils.js';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
 import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
 import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
@@ -154,7 +155,21 @@ function sway(mat, amount, height) {
   return mat;
 }
 
-const dummy = new THREE.Object3D(), nearby = [];
+const dummy = new THREE.Object3D(), nearby = [], leafy = [];
+// Leaf LOD: every other leaf, grown to the same total area, kept in the same buffers after the full set.
+function thin(geo) {
+  const quads = geo.attributes.position.count / 4, keep = [...Array(quads).keys()].filter(q => !(q & 2)), full = geo.index.count;
+  for (const [name, a] of Object.entries(geo.attributes)) {
+    const n = a.itemSize, out = new Float32Array((quads + keep.length) * 4 * n); out.set(a.array);
+    keep.forEach((q, j) => { for (let k = 0; k < n; k++) {
+      const c = (a.array[q * 4 * n + k] + a.array[(q * 4 + 2) * n + k]) / 2;
+      for (let v = 0; v < 4; v++) { const x = a.array[(q * 4 + v) * n + k]; out[((quads + j) * 4 + v) * n + k] = name === 'position' ? c + (x - c) * Math.SQRT2 : x; }
+    } });
+    geo.setAttribute(name, new THREE.BufferAttribute(out, n));
+  }
+  geo.setIndex([...geo.index.array, ...keep.flatMap((_, j) => [0, 1, 2, 0, 2, 3].map(v => (quads + j) * 4 + v))]);
+  geo.userData.lod = [full, geo.index.count - full]; geo.setDrawRange(0, full);
+}
 // Instanced in map quadrants so trees behind you are skipped entirely.
 function scatter(geo, mat, spots, shadow = true, size = 32, near = 0) {
   const cells = new Map();
@@ -163,6 +178,9 @@ function scatter(geo, mat, spots, shadow = true, size = 32, near = 0) {
     const m = new THREE.InstancedMesh(geo, mat, list.length);
     list.forEach((p, i) => { dummy.position.set(p.x, p.y, p.z); dummy.rotation.set(0, p.r, 0); dummy.scale.setScalar(p.s); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix); if (p.c) m.setColorAt(i, p.c); });
     m.castShadow = shadow; m.receiveShadow = true; m.computeBoundingSphere(); scene.add(m);
+    // Shadows and distant cells draw the thinned leaves.
+    const lod = geo.userData.lod;
+    if (lod) { leafy.push(m); m.onBeforeShadow = () => geo.setDrawRange(...lod); m.onBeforeRender = () => geo.setDrawRange(...(m.userData.far ? lod : [0, lod[0]])); }
     // Detail plants only exist around the camera.
     if (near) nearby.push({m, near, full: list.length});
   }
@@ -179,6 +197,7 @@ function grow(preset, seedNo, height, leafScale) {
   for (const g of parts) { g.computeBoundingBox(); box.union(g.boundingBox); }
   const k = height / (box.max.y - box.min.y);
   for (const g of parts) g.scale(k, k, k);
+  thin(t.leavesMesh.geometry);
   return {bark: t.branchesMesh, leaf: t.leavesMesh};
 }
 
@@ -309,10 +328,15 @@ function fit(src, length) {
   return g;
 }
 // The pistol file holds spare parts laid out beside the assembled gun.
-const spares = []; pistol.traverse(o => { if (/_b$|magazine|bullet/.test(o.name)) spares.push(o); }); spares.forEach(o => o.removeFromParent());
+const spares = []; pistol.traverse(o => { if (/_b$|magazine|bullet/.test(o.name)) spares.push(o); });
+rifle.traverse(o => { if (/bullet/.test(o.name)) spares.push(o); }); // a loose cartridge floating under the magazine
+spares.forEach(o => o.removeFromParent());
 const guns = [fit(rifle, 1.1), fit(pistol, 0.22)]; guns.forEach(g => cam.add(g));
 const flash = new THREE.PointLight('#ffb45a', 0, 10); flash.position.set(0.16, -0.11, -1.1); cam.add(flash);
-const spark = new THREE.Mesh(new THREE.SphereGeometry(0.03, 8, 6), new THREE.MeshBasicMaterial({color: new THREE.Color(14, 7, 2)})); cam.add(spark);
+// A muzzle flash is a ragged star of thin tongues of flame, one longer down the barrel.
+const spark = new THREE.Mesh(mergeGeometries([...[0, 1, 2, 3, 4].map(i => new THREE.ConeGeometry(0.008, 0.05 + (i % 2) * 0.02, 5, 1, true).translate(0, 0.028, 0).rotateZ(i * 1.2566)),
+  new THREE.ConeGeometry(0.014, 0.09, 6, 1, true).translate(0, 0.045, 0).rotateX(-Math.PI / 2)]),
+  new THREE.MeshBasicMaterial({color: new THREE.Color(7, 3.5, 1), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide})); cam.add(spark);
 
 // The model has only walk and run clips. Legs blend those; arms, crouching and falling are posed here.
 const TONES = {blue: '#aebcd8', red: '#e8bc94'};
@@ -346,10 +370,13 @@ function reach(upper, lower, hand, target, towards) {
 }
 const soldiers = [...Array(UNITS)].map(() => {
   const root = new THREE.Group(), lean = new THREE.Group(), body = clone(soldierGlb.scene), skins = []; lean.add(body); root.add(lean); scene.add(root);
-  body.traverse(o => { if (!o.isMesh) return; o.castShadow = true; o.frustumCulled = false; o.material = o.material.clone(); o.material.metalness = 0; skins.push(o.material); });
+  body.traverse(o => { if (!o.isMesh) return; o.castShadow = true; o.material = o.material.clone(); o.material.metalness = 0; skins.push(o.material); });
   body.updateMatrixWorld(true);
   const height = new THREE.Box3().setFromObject(body, true).getSize(new THREE.Vector3()).y;
   body.scale.multiplyScalar(1.8 / height); body.rotation.y = Math.PI;
+  // A roomy sphere around every pose, so soldiers out of view (and out of the sun's box) are skipped.
+  root.updateMatrixWorld(true);
+  body.traverse(o => { if (o.isSkinnedMesh) o.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.9, 0), 2.5).applyMatrix4(o.matrixWorld.clone().invert()); });
   const bones = Object.fromEntries(BONES.map(n => [n, body.getObjectByName(n)]).filter(e => e[1]));
   const rest = Object.values(bones).map(b => ({b, q: b.quaternion.clone(), p: b.position.clone()}));
   const tag = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.16, 4), new THREE.MeshBasicMaterial({color: '#4aa8ff'})); tag.rotation.x = Math.PI; tag.position.y = 2.15; root.add(tag);
@@ -407,6 +434,164 @@ function animate(o, u, s, t, dt) {
   reach(B.RightArm, B.RightForeArm, B.RightHand, grip, elbowOut.copy(right).addScaledVector(AXIS_Y, -0.9));
   reach(B.LeftArm, B.LeftForeArm, B.LeftHand, fore, elbowOut.copy(right).negate().addScaledVector(AXIS_Y, -1.4));
 }
+// ---- First-person arms and the motion of the held weapon. Everything here hangs off the two gun groups.
+// Sleeves are the soldier's own arm, cut out of the skinned mesh and laid along -Y from a wrist at the origin.
+const skin = soldierGlb.scene.getObjectByProperty('type', 'SkinnedMesh');
+function sleeveGeometry(side) {
+  const names = skin.skeleton.bones.map(b => b.name), fore = names.indexOf(side + 'ForeArm'), keep = [fore, names.indexOf(side + 'Arm')];
+  const src = skin.geometry, J = src.attributes.skinIndex, W = src.attributes.skinWeight, ix = src.index, faces = [];
+  const owner = i => { let best = 0; for (let k = 1; k < 4; k++) if (W.getComponent(i, k) > W.getComponent(i, best)) best = k; return J.getComponent(i, best); };
+  for (let i = 0; i < ix.count; i += 3) { const f = [ix.getX(i), ix.getX(i + 1), ix.getX(i + 2)]; if (f.every(v => keep.includes(owner(v)))) faces.push(...f); }
+  const g = new THREE.BufferGeometry();
+  for (const n of ['position', 'normal', 'uv']) { const a = src.attributes[n];
+    g.setAttribute(n, new THREE.Float32BufferAttribute(faces.flatMap(i => [...Array(a.itemSize)].map((_, k) => a.getComponent(i, k))), a.itemSize)); }
+  g.applyMatrix4(skin.skeleton.boneInverses[fore].clone().multiply(skin.bindMatrix));
+  g.translate(0, -skin.skeleton.bones[names.indexOf(side + 'Hand')].position.y, 0); g.scale(0.0082, 0.0105, 0.0082);
+  return g;
+}
+const sleeveMat = skin.material.clone(); sleeveMat.metalness = 0; sleeveMat.roughness = 0.95; sleeveMat.color.set(TONES.blue);
+// Leather grain, made once on a canvas.
+const grain = document.createElement('canvas'); grain.width = grain.height = 64;
+const speck = grain.getContext('2d'); for (let i = 0; i < 4096; i++) { speck.fillStyle = `hsl(0 0% ${70 + Math.random() * 30}%)`; speck.fillRect(i % 64, i >> 6, 1, 1); }
+const leatherGrain = new THREE.CanvasTexture(grain); leatherGrain.wrapS = leatherGrain.wrapT = THREE.RepeatWrapping; leatherGrain.repeat.set(2, 2);
+const gloveMat = new THREE.MeshStandardMaterial({vertexColors: true, map: leatherGrain, bumpMap: leatherGrain, bumpScale: 1.5, roughness: 0.72});
+const LEATHER = '#4a4534', PALM = '#2c2a22', STRAP = '#1c1b17', UP = new THREE.Vector3(0, 1, 0);
+// A glove is rounded, tapering chains: [colour, radius at the start, radius at the end, ...joints].
+function gloveGeometry(chains) {
+  const parts = [], paint = new THREE.Color();
+  for (const [color, r0, r1, ...joints] of chains) {
+    paint.set(color);
+    const add = g => { g.setAttribute('color', new THREE.Float32BufferAttribute([...Array(g.attributes.position.count)].flatMap(() => paint.toArray()), 3)); parts.push(g); };
+    let last = null, lastR = 0;
+    joints.forEach((p, i) => {
+      // Slightly slimmer than the joints are laid out, with a waist between knuckles so fingers do not read as tubes.
+      const at = new THREE.Vector3(...p), r = (r0 + (r1 - r0) * i / Math.max(1, joints.length - 1)) * (color === PALM ? 0.9 : 1);
+      add(new THREE.SphereGeometry(r, 10, 8).translate(at.x, at.y, at.z));
+      if (last) { const d = at.clone().sub(last), len = d.length(), c = new THREE.CylinderGeometry(r, lastR, len, 10, 4, true), v = c.attributes.position;
+        for (let k = 0; k < v.count; k++) { const waist = 1 - 0.1 * Math.sin((v.getY(k) / len + 0.5) * Math.PI); v.setX(k, v.getX(k) * waist); v.setZ(k, v.getZ(k) * waist); }
+        c.computeVertexNormals(); c.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(UP, d.normalize())); c.translate((at.x + last.x) / 2, (at.y + last.y) / 2, (at.z + last.z) / 2); add(c); }
+      last = at; lastR = r;
+    });
+  }
+  return mergeGeometries(parts);
+}
+// A padded guard over each knuckle, where every finger chain starts.
+const knuckles = fingers => fingers.filter(f => f[0] === PALM).map(f => [STRAP, f[1] * 1.18, f[1] * 1.18, f[3]]);
+// Wrist and finger joints are in the gun's own space: -Z down the barrel, +Y up, +X right.
+function arm(gun, side, wrist, elbow, fingers) {
+  const group = new THREE.Group(), back = new THREE.Vector3(...elbow).normalize(), w = new THREE.Vector3(...wrist);
+  const along = d => w.clone().addScaledVector(back, d).toArray();
+  const hand = new THREE.Mesh(gloveGeometry([...fingers, ...knuckles(fingers), [LEATHER, 0.024, 0.026, wrist, along(0.035)], [STRAP, 0.028, 0.029, along(0.028), along(0.04)]]), gloveMat);
+  const sleeve = new THREE.Mesh(sleeveGeometry(side), sleeveMat);
+  sleeve.position.set(...along(0.025)); sleeve.quaternion.setFromUnitVectors(UP, back.negate());
+  group.add(hand, sleeve); gun.add(group); return group;
+}
+// Rifle: trigger hand round the wrist of the stock, support hand under the fore-end.
+const rifleRight = arm(guns[0], 'Right', [0.04, -0.018, 0.352], [0.45, -0.5, 0.74], [
+  [LEATHER, 0.017, 0.012, [0.036, -0.014, 0.34], [0.022, 0.02, 0.278]], [LEATHER, 0.017, 0.012, [0.036, -0.016, 0.342], [0.024, 0.002, 0.282]],
+  [LEATHER, 0.017, 0.012, [0.036, -0.018, 0.345], [0.024, -0.015, 0.29]], [LEATHER, 0.016, 0.011, [0.036, -0.022, 0.347], [0.023, -0.029, 0.3]],
+  [PALM, 0.0105, 0.0085, [0.022, 0.02, 0.278], [0.017, 0.008, 0.25], [0.001, -0.004, 0.239]],
+  [PALM, 0.011, 0.009, [0.024, 0.002, 0.282], [0.011, -0.021, 0.274], [-0.012, -0.025, 0.275], [-0.025, -0.011, 0.279]],
+  [PALM, 0.011, 0.009, [0.024, -0.015, 0.29], [0.01, -0.035, 0.286], [-0.012, -0.037, 0.29], [-0.025, -0.022, 0.294]],
+  [PALM, 0.01, 0.008, [0.023, -0.029, 0.3], [0.008, -0.045, 0.301], [-0.01, -0.046, 0.305], [-0.022, -0.033, 0.309]],
+  [LEATHER, 0.016, 0.009, [0.034, 0.002, 0.33], [0.014, 0.04, 0.31], [-0.012, 0.042, 0.29], [-0.026, 0.026, 0.27]]]);
+const rifleLeft = arm(guns[0], 'Left', [-0.052, -0.028, 0.05], [-0.72, -0.5, 0.48], [
+  [LEATHER, 0.017, 0.013, [-0.046, -0.026, 0.038], [-0.008, -0.002, -0.052]], [LEATHER, 0.017, 0.013, [-0.046, -0.028, 0.04], [-0.004, -0.004, -0.028]],
+  [LEATHER, 0.017, 0.013, [-0.046, -0.03, 0.043], [-0.004, -0.004, -0.004]], [LEATHER, 0.016, 0.012, [-0.046, -0.032, 0.046], [-0.008, -0.004, 0.019]],
+  [PALM, 0.012, 0.0095, [-0.008, -0.002, -0.052], [0.017, 0.012, -0.058], [0.022, 0.035, -0.06], [0.014, 0.051, -0.06]],
+  [PALM, 0.012, 0.0095, [-0.004, -0.004, -0.028], [0.02, 0.011, -0.032], [0.025, 0.035, -0.034], [0.017, 0.052, -0.034]],
+  [PALM, 0.012, 0.0095, [-0.004, -0.004, -0.004], [0.02, 0.011, -0.007], [0.025, 0.034, -0.008], [0.018, 0.05, -0.008]],
+  [PALM, 0.011, 0.009, [-0.008, -0.004, 0.019], [0.017, 0.01, 0.018], [0.022, 0.03, 0.018], [0.016, 0.045, 0.018]],
+  [LEATHER, 0.016, 0.009, [-0.04, -0.01, 0.03], [-0.035, 0.022, 0.002], [-0.029, 0.04, -0.026], [-0.024, 0.047, -0.047]]]);
+// Pistol: both hands, the left one wrapped over the right.
+const pistolRight = arm(guns[1], 'Right', [0.026, -0.058, 0.138], [0.32, -0.42, 0.85], [
+  [LEATHER, 0.015, 0.012, [0.022, -0.048, 0.124], [0.022, 0.01, 0.068]], [LEATHER, 0.015, 0.012, [0.022, -0.052, 0.122], [0.024, -0.012, 0.06]],
+  [LEATHER, 0.015, 0.012, [0.022, -0.056, 0.122], [0.024, -0.03, 0.062]], [LEATHER, 0.014, 0.011, [0.022, -0.06, 0.124], [0.022, -0.047, 0.065]],
+  [LEATHER, 0.016, 0.014, [0.016, 0.002, 0.103], [0.018, -0.04, 0.11]],
+  [PALM, 0.01, 0.0082, [0.022, 0.01, 0.068], [0.019, 0.012, 0.036], [0.006, 0.01, 0.014]],
+  [PALM, 0.0102, 0.0086, [0.024, -0.012, 0.06], [0.011, -0.016, 0.033], [-0.012, -0.016, 0.033], [-0.023, -0.014, 0.05]],
+  [PALM, 0.0102, 0.0086, [0.024, -0.03, 0.062], [0.011, -0.033, 0.037], [-0.012, -0.033, 0.037], [-0.023, -0.031, 0.054]],
+  [PALM, 0.0096, 0.008, [0.022, -0.047, 0.065], [0.01, -0.05, 0.042], [-0.011, -0.05, 0.042], [-0.021, -0.048, 0.058]],
+  [LEATHER, 0.013, 0.009, [0.014, -0.026, 0.116], [-0.008, -0.002, 0.106], [-0.022, 0.006, 0.074], [-0.023, 0.009, 0.046]]]);
+const pistolLeft = arm(guns[1], 'Left', [-0.052, -0.072, 0.128], [-0.45, -0.42, 0.78], [
+  [LEATHER, 0.017, 0.013, [-0.048, -0.066, 0.115], [-0.03, -0.024, 0.05]], [LEATHER, 0.017, 0.013, [-0.048, -0.07, 0.115], [-0.03, -0.042, 0.052]],
+  [LEATHER, 0.016, 0.012, [-0.048, -0.074, 0.117], [-0.029, -0.058, 0.056]], [LEATHER, 0.015, 0.011, [-0.048, -0.078, 0.12], [-0.027, -0.07, 0.064]],
+  [PALM, 0.0105, 0.0088, [-0.03, -0.024, 0.05], [-0.016, -0.027, 0.018], [0.012, -0.027, 0.019], [0.032, -0.025, 0.038]],
+  [PALM, 0.0105, 0.0088, [-0.03, -0.042, 0.052], [-0.016, -0.045, 0.022], [0.012, -0.045, 0.023], [0.032, -0.042, 0.042]],
+  [PALM, 0.0102, 0.0085, [-0.029, -0.058, 0.056], [-0.015, -0.061, 0.028], [0.011, -0.061, 0.029], [0.03, -0.059, 0.048]],
+  [PALM, 0.0096, 0.008, [-0.027, -0.07, 0.064], [-0.013, -0.074, 0.038], [0.01, -0.074, 0.039], [0.027, -0.072, 0.056]],
+  [LEATHER, 0.014, 0.009, [-0.038, -0.048, 0.098], [-0.033, -0.016, 0.072], [-0.027, -0.004, 0.044], [-0.024, 0, 0.018]]]);
+// What the hands carry while reloading.
+const cartridge = new THREE.Mesh(new THREE.CylinderGeometry(0.0035, 0.006, 0.07, 8).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({color: '#b08a45', metalness: 0.8, roughness: 0.35}));
+cartridge.position.set(0.004, -0.006, 0.232); rifleRight.add(cartridge);
+const magazine = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.085, 0.032), new THREE.MeshStandardMaterial({color: '#17181a', metalness: 0.7, roughness: 0.4}));
+magazine.position.set(-0.028, -0.008, 0.11); magazine.rotation.x = -0.22; pistolLeft.add(magazine);
+// Moving parts of the guns, slid along the barrel line in their own parent's space.
+function slider(gun, names) {
+  gun.updateMatrixWorld(true);
+  const moves = []; gun.traverse(o => { if (!names.test(o.name) || !o.isMesh) return;
+    const a = o.parent.worldToLocal(gun.localToWorld(new THREE.Vector3())), b = o.parent.worldToLocal(gun.localToWorld(new THREE.Vector3(0, 0, 1)));
+    moves.push({o, rest: o.position.clone(), back: b.sub(a)}); });
+  return travel => { for (const m of moves) m.o.position.copy(m.rest).addScaledVector(m.back, travel); };
+}
+const bolt = slider(guns[0], /bolt_[ab]$/), slide = slider(guns[1], /slide_a|hammer_a/);
+const muzzles = [new THREE.Vector3(-0.006, 0.046, -0.565), new THREE.Vector3(-0.001, 0.047, -0.118)];
+const smooth = THREE.MathUtils.smoothstep, clamp = THREE.MathUtils.clamp;
+// Hand offsets over a reload: [progress, x, y, z].
+function path(out, p, keys) {
+  let i = 1; while (i < keys.length - 1 && keys[i][0] < p) i++;
+  const a = keys[i - 1], b = keys[i], f = smooth(p, a[0], b[0]);
+  out.set(a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f);
+}
+const RELOAD_RIFLE = [[0, 0, 0, 0], [0.1, 0.012, 0.035, -0.05], [0.2, 0.012, 0.035, 0.022], [0.32, 0.09, -0.17, 0.06], [0.44, -0.004, 0.082, -0.07], [0.51, -0.004, 0.058, -0.072],
+  [0.6, 0.09, -0.17, 0.06], [0.7, -0.004, 0.082, -0.07], [0.77, -0.004, 0.056, -0.072], [0.85, 0.012, 0.035, 0.022], [0.92, 0.012, 0.035, -0.05], [1, 0, 0, 0]];
+const RELOAD_PISTOL = [[0, 0, 0, 0], [0.14, -0.012, -0.06, 0], [0.34, -0.05, -0.28, 0.06], [0.56, 0.028, -0.055, -0.04], [0.66, 0.028, -0.008, -0.04], [0.73, 0.028, -0.022, -0.04], [0.9, 0, 0, 0], [1, 0, 0, 0]];
+const view = {held: 0, dip: 1, yaw: 0, pitch: 0, swayX: 0, swayY: 0, ads: 0, run: 0, walk: 0};
+const scope = document.createElement('div'); cv.after(scope);
+scope.style.cssText = 'position:fixed;inset:0;pointer-events:none;display:none;background:linear-gradient(#000a,#000a) 50% 50%/62vmin 1px no-repeat,linear-gradient(#000a,#000a) 50% 50%/1px 62vmin no-repeat,radial-gradient(circle at center,transparent 39vmin,#000a 41vmin,#000 46vmin)';
+function holdWeapon(s, me, t, dt, show) {
+  const want = s[me + 7], ease = rate => Math.min(1, dt * rate);
+  view.dip = !show ? 1 : want !== view.held ? Math.min(1, view.dip + dt * 9) : Math.max(0, view.dip - dt * 5);
+  if (view.dip === 1) view.held = want;
+  const i = view.held, speed = s[me + 19], stance = s[me + 18], age = t - s[me + 13];
+  const p = s[me + 11] > 0 && want === i ? clamp(1 - s[me + 11] / (i ? 70 : 140), 0, 1) : 0;
+  view.ads += ((zoomed && !p ? 1 : 0) - view.ads) * ease(14);
+  view.run += ((speed > 6 && !stance && !zoomed && !p && !(age >= 0 && age < 20) ? 1 : 0) - view.run) * ease(8);
+  view.walk += ((s[me + 17] === 0 && stance !== 2 ? clamp(speed / 5, 0, 1.3) : 0) - view.walk) * ease(8);
+  // The weapon trails a little behind the view.
+  const turnY = Math.atan2(Math.sin(yaw - view.yaw), Math.cos(yaw - view.yaw)), turnP = pitch - view.pitch; view.yaw = yaw; view.pitch = pitch;
+  view.swayX += (clamp(turnY * 0.5, -0.035, 0.035) - view.swayX) * ease(10); view.swayY += (clamp(turnP * 0.5, -0.03, 0.03) - view.swayY) * ease(10);
+  const fresh = s[me + 13] > 0 && age >= 0 && age < 30, kick = fresh ? (age < 2 ? 0.6 + age * 0.2 : Math.exp(-(age - 2) / 5)) : 0;
+  const ads = view.ads, run = view.run, loose = 1 - ads * 0.85, breathe = Math.sin(t / 55) * 0.0022 * loose;
+  const reloading = smooth(p, 0, 0.14) - smooth(p, 0.86, 1);
+
+  // Working the rifle's bolt after a shot, or holding it open to feed cartridges.
+  const cycle = !i && !p && s[me + 13] > 0 && age >= 12 && age < 50 && s[me + 8] > 0 ? (age - 12) / 38 : 0;
+  const reach = smooth(cycle, 0, 0.25) - smooth(cycle, 0.75, 1), pull = smooth(cycle, 0.25, 0.45) - smooth(cycle, 0.55, 0.75);
+  rifleRight.position.set(0.012 * reach, 0.035 * reach, -0.05 * reach + 0.072 * pull);
+  if (p && !i) path(rifleRight.position, p, RELOAD_RIFLE);
+  bolt(!i && p ? 0.072 * (smooth(p, 0.1, 0.2) - smooth(p, 0.85, 0.92)) : 0.072 * pull);
+  cartridge.visible = !i && ((p > 0.32 && p < 0.5) || (p > 0.6 && p < 0.76));
+  if (p && i) path(pistolLeft.position, p, RELOAD_PISTOL); else pistolLeft.position.set(0, 0, 0);
+  magazine.visible = i === 1 && p > 0.3 && p < 0.68;
+  const empty = i === 1 && s[me + 9] <= 0 && !(p > 0.82);
+  slide(i === 1 && fresh && age < 7 ? 0.035 * (1 - age / 7) : empty ? 0.03 : 0);
+
+  const g = guns[i]; guns.forEach(o => o.visible = o === g && show && !(!i && ads > 0.6));
+  const mix = (hip, aim) => hip + (aim - hip) * ads;
+  const bobX = Math.cos(bob / 2) * 0.014 * view.walk * loose * (1 + run), bobY = -Math.abs(Math.sin(bob / 2)) * 0.014 * view.walk * loose * (1 + run);
+  g.position.set(mix(i ? 0.11 : 0.15, 0) + bobX + view.swayX * loose - run * (i ? 0.02 : 0.08) - reloading * (i ? 0.045 : 0.05),
+    mix(i ? -0.14 : -0.175, i ? -0.064 : -0.12) + bobY + breathe - view.swayY * loose - view.dip * 0.3 + kick * 0.012 * loose - run * (i ? 0.03 : 0.025) + reloading * (i ? 0.025 : 0.01),
+    mix(i ? -0.46 : -0.66, i ? -0.52 : -0.6) + kick * (i ? 0.045 : 0.085) * (1 - ads * 0.4));
+  g.rotation.set(kick * (i ? 0.3 : 0.11) * (1 - ads * 0.55) - view.dip * 0.9 + run * (i ? 0.55 : -0.2) + reloading * (i ? 0.4 : 0.14) - view.swayY * 1.5 * loose,
+    mix(i ? 0.07 : 0.085, 0) + view.swayX * 1.5 * loose + run * (i ? 0.25 : 0.75),
+    -view.swayX * 2 + bobX * 2 + run * (i ? 0 : 0.25) + reloading * (i ? -0.45 : 0.4) - reach * 0.08);
+
+  scope.style.display = show && !i && ads > 0.6 ? 'block' : 'none';
+  spark.position.copy(muzzles[i]).applyQuaternion(g.quaternion).add(g.position);
+  if (zoomed && !want) spark.position.set(0, -0.08, -1.15);
+  flash.position.copy(spark.position).z -= 0.35; // ahead of the muzzle, so it does not bleach the hands
+}
 const tracers = [...Array(UNITS)].map(() => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
   new THREE.LineBasicMaterial({color: new THREE.Color(6, 4, 1.5), transparent: true})); l.frustumCulled = false; scene.add(l); return l; });
 const nades = [...Array(16)].map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), new THREE.MeshStandardMaterial({color: '#2e3b22', metalness: 0.5, roughness: 0.4})); m.castShadow = true; scene.add(m);
@@ -452,7 +637,6 @@ function graphics(next) {
   const ratio = Math.min(devicePixelRatio, level.ratio);
   R.setPixelRatio(ratio); composer.setPixelRatio(ratio);
   composer.passes[1].enabled = level.bloom; shafts.enabled = level.shafts; sun.castShadow = level.shadows;
-  for (const n of nearby) n.m.count = Math.floor(n.full * level.grass);
 }
 const resize = () => { R.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); };
 addEventListener('resize', resize); resize();
@@ -471,6 +655,8 @@ function burst(volume, cutoff, length) {
   g.gain.setValueAtTime(volume, ac.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + length);
   src.connect(f).connect(g).connect(ac.destination); src.start(0, 0, length);
 }
+// Browsers only let sound start after a click or key press.
+for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => ac?.resume());
 function audio() {
   if (ac) return;
   ac = new AudioContext(); noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
@@ -519,11 +705,11 @@ $('joinb').onclick = () => { const c = clean($('code').value); if (c.length === 
 $('code').onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') $('joinb').click(); };
 $('copy').onclick = () => { const link = `${location.origin}${location.pathname}?room=${code}`; navigator.clipboard?.writeText(link).then(() => message = 'Link copied', () => message = link).finally(screen); };
 addEventListener('pagehide', () => room?.leave());
-$('leave').onclick = () => { room?.leave(); location.search = ''; };
+$('leave').onclick = async () => { await room?.leave(); location.search = ''; };
 $('go').onclick = () => { running = true; newMatch(); enter(); tellLobby(); for (const [peer, slot] of roster) net.join(peer, slot); lock(); };
 $('team').onclick = () => hosting ? (move(null), screen()) : sendLobby?.({switch: true});
 $('resume').onclick = () => { paused = false; screen(); if (!demo) lock(); };
-$('quit').onclick = () => { if (code) { room?.leave(); location.search = ''; } else { playing = false; message = ''; screen(); } };
+$('quit').onclick = async () => { if (code) { await room?.leave(); location.search = ''; } else { playing = false; message = ''; screen(); } };
 cv.addEventListener('mousedown', () => { if (playing && !paused && !demo && !document.pointerLockElement) lock(); });
 
 // ---- Online rooms (Trystero finds the other browsers; game data then flows directly between them).
@@ -557,33 +743,48 @@ async function online() {
   room.onError(e => { message = e.code === 'peer-connect-failed' ? 'Could not connect to a player directly (their network or yours blocks it)' : `Connection problem: ${e.code}`; screen(); });
   // players: everyone but the host, as the host last listed them. The lowest seat takes over if it leaves.
   players = [];
+  // Two browsers can each think they host (a stall, a dropped link). The newer, then bigger, room wins.
+  let epoch = 0; const nonce = Math.random();
   const heir = () => players.slice().sort((a, b) => a[1] - b[1])[0];
   const lead = tick => {
     net = hostNet(sim, (peer, m) => sendState(m, peer), tick);
     data.onMessage((bytes, {peerId}) => net.receive(peerId, floats(bytes)));
-    talk.onMessage((m, {peerId}) => { if (m?.switch && roster.has(peerId)) { move(peerId); screen(); } });
-    room.onPeerJoin(({peerId}) => {
+    const waiting = new Set();
+    const admit = peerId => {
       const slot = free();
-      if (slot === undefined) return sendLobby({full: true}, peerId);
-      roster.set(peerId, slot); message = '';
+      if (slot === undefined) { waiting.add(peerId); return sendLobby({full: true}, peerId); }
+      waiting.delete(peerId); roster.set(peerId, slot); message = '';
       tellLobby();
       if (running) net.join(peerId, slot);
       screen();
+    };
+    talk.onMessage((m, {peerId}) => {
+      if (m?.switch && roster.has(peerId)) { move(peerId); screen(); }
+      const theirs = m?.beacon;
+      if (!theirs) return;
+      const mine = [epoch, roster.size, nonce], k = mine.findIndex((v, i) => v !== theirs[i]);
+      if (k >= 0 && theirs[k] > mine[k]) location.reload(); // rejoins as a guest: the address has no host flag
     });
-    room.onPeerLeave(({peerId}) => { roster.delete(peerId); net.leave(peerId); tellLobby(); screen(); });
+    room.onPeerJoin(({peerId}) => admit(peerId));
+    room.onPeerLeave(({peerId}) => {
+      waiting.delete(peerId); roster.delete(peerId); net.leave(peerId); tellLobby(); screen();
+      if (waiting.size) admit(waiting.values().next().value);
+    });
   };
+  setInterval(() => { if (hosting) sendLobby({beacon: [epoch, roster.size, nonce]}); }, 2000);
   // The host left: one guest carries the match on from the last tick it confirmed.
   const takeOver = () => {
     const tick = net.tick, ready = running && net.ready;
     if (ready) sim.state().set(net.confirmed);
-    hosting = true; roster = new Map(players.filter(p => p[1] !== my)); running = ready;
+    hosting = true; epoch++; roster = new Map(players.filter(p => p[1] !== my)); running = ready;
     lead(tick); net.my = my;
     message = ready ? '' : 'The host left. You are the host now.';
     tellLobby();
     if (ready) for (const [peer, slot] of roster) net.join(peer, slot);
     screen();
   };
-  if (hosting) { lead(0); message = ''; }
+  // Sharing or reloading the address bar must not create a second host.
+  if (hosting) { history.replaceState(null, '', `?room=${code}`); lead(0); message = ''; }
   else {
     net = guestNet(sim, m => hostId && sendState(m, hostId));
     data.onMessage((bytes, {peerId}) => {
@@ -593,10 +794,14 @@ async function online() {
       if (m[0] === 3) { my = net.my; running = true; if (!playing) enter(); }
     });
     talk.onMessage((m, {peerId}) => {
+      if (hosting) return;
+      if (peerId === hostId) heard = performance.now(); else if (m?.beacon && m.beacon[0] > epoch) epoch = m.beacon[0];
       if (m?.full) { message = 'That room is full'; return screen(); }
-      if (!m?.rules || (hostId && peerId !== hostId && peerId !== heir()?.[0])) return;
+      // Someone else may only take the host's place once the host has gone quiet.
+      if (!m?.rules || (hostId && peerId !== hostId && (peerId !== heir()?.[0] || performance.now() - heard < 4000))) return;
       if (hostId && peerId !== hostId) net.newHost();
       hostId = peerId; players = m.players ?? []; Object.assign(rules, m.rules); message = '';
+      if (running && !m.running) running = playing = false;
       if (!running) my = m.you;
       if (!playing) { $('roster').textContent = rosterText(m.slots, m.you); screen(); }
     });
@@ -613,7 +818,7 @@ async function online() {
       else players = players.filter(p => p[0] !== peerId);
     });
     message = 'Looking for the room...';
-    setTimeout(() => { if (!hostId) { message = 'No host found with that code yet. Still looking...'; screen(); } }, 15000);
+    setTimeout(() => { if (!hostId && message === 'Looking for the room...') { message = 'No host found with that code yet. Still looking...'; screen(); } }, 15000);
   }
   $('roomcode').textContent = code;
   if (hosting) $('roster').textContent = rosterText([0], 0);
@@ -633,7 +838,7 @@ function padMenu() {
     const items = [...document.querySelectorAll('#menu button')].filter(b => b.offsetParent && !b.disabled), at = items.indexOf(document.activeElement);
     const step = hit(15) || hit(13) ? 1 : hit(14) || hit(12) ? -1 : 0;
     if (items.length && step) items[at < 0 ? 0 : (at + step + items.length) % items.length].focus();
-    if (hit(0)) (at < 0 ? items[0] : items[at])?.click();
+    if (hit(0)) (at < 0 ? items.find(b => ['resume', 'go', 'play'].includes(b.id)) ?? items[0] : items[at])?.click();
   }
   padWas = pad.buttons.map(b => b.pressed);
 }
@@ -651,7 +856,7 @@ let zoomed = false;
 function tick() {
   const online = !!net && running;
   // A closed tab does not always say goodbye: a silent host counts as gone.
-  if (online && !hosting && hostId && performance.now() - heard > 5000) hostGone?.();
+  if (online && !hosting && hostId && performance.now() - heard > 10000) hostGone?.();
   // Online the match never stops; offline the menu pauses it.
   if (!online && (!playing || (paused && !demo))) return;
   const own = new Float32Array(12);
@@ -794,17 +999,15 @@ function draw() {
   v.set(45, 30, -30).normalize().multiplyScalar(300).add(cam.position).project(cam);
   const facing = cam.getWorldDirection(from).dot(v3b.set(45, 30, -30).normalize());
   shafts.uniforms.sunAt.value.set(v.x * 0.5 + 0.5, v.y * 0.5 + 0.5); shafts.uniforms.power.value = Math.max(0, facing) * (1 - storm);
-  for (const n of nearby) { const c = n.m.boundingSphere; n.m.visible = c.center.distanceTo(cam.position) - c.radius < n.near * level.reach; }
+  // Grass thins to half towards the edge of its range.
+  for (const n of nearby) { const c = n.m.boundingSphere, d = (c.center.distanceTo(cam.position) - c.radius) / (n.near * level.reach);
+    n.m.visible = d < 1; n.m.count = Math.floor(n.full * level.grass * (1 - 0.5 * Math.min(1, Math.max(0, (d - 0.35) / 0.65)))); }
+  for (const m of leafy) { const c = m.boundingSphere; m.userData.far = c.center.distanceTo(cam.position) - c.radius > 24 * level.reach; }
 
-  const weapon = s[me + 7], age = t - s[me + 13], reload = s[me + 11] > 0 ? Math.sin(s[me + 11] / (weapon ? 70 : 140) * Math.PI) : 0;
-  guns.forEach((g, i) => {
-    g.visible = mine && myAlive && weapon === i && !(zoomed && i === 0);
-    const kick = age < 10 ? 1 - age / 10 : 0, x = zoomed ? 0 : i ? 0.17 : 0.2, y = i ? (zoomed ? -0.09 : -0.14) : -0.19;
-    g.position.set(x + Math.cos(bob / 2) * 0.008, y - reload * 0.22 + Math.sin(bob) * 0.006, (i ? -0.42 : -0.62) + kick * 0.08);
-    g.rotation.set(kick * (i ? 0.35 : 0.12) - reload * 0.7, 0.02, 0);
-  });
-  spark.position.set(zoomed ? 0 : 0.16, zoomed ? -0.08 : -0.11, weapon ? -0.6 : -1.15);
-  const lit = mine && age >= 0 && age < 4; flash.intensity = lit ? 16 : 0; spark.visible = lit && !(zoomed && !weapon);
+  const weapon = s[me + 7], age = t - s[me + 13];
+  holdWeapon(s, me, t, dt, mine && myAlive);
+  const lit = mine && age >= 0 && age < 4; flash.intensity = lit ? 6 : 0; spark.visible = lit && !(zoomed && !weapon);
+  if (lit) { spark.scale.setScalar(0.6 + Math.random() * 0.7); spark.rotation.z = Math.random() * 6.3; }
 
   rain.visible = storm > 0.05; rain.geometry.setDrawRange(0, Math.floor(DROPS * storm) * 2);
   if (rain.visible) { drops.forEach((d, i) => { d[1] -= dt * 19; if (d[1] < 0) d[1] += 18;
@@ -835,6 +1038,7 @@ function draw() {
   else if (mine && !myAlive) banner = mode === 2 ? 'YOU ARE OUT' : `BACK IN ${Math.ceil(Math.max(0, s[me + 12]) / 60)}`;
   else if (mine && !paused && !document.pointerLockElement && !navigator.getGamepads().some(Boolean)) banner = 'CLICK TO AIM';
   else if (mine && praise && performance.now() - praiseAt < 1600) banner = praise;
+  else if (mine && mode === 2 && t < 1200) banner = `CIRCLE CLOSES IN ${Math.ceil((1200 - t) / 60)}`;
   if ($('banner').textContent !== banner) $('banner').textContent = banner;
   report(s, t, mode, size, mine);
 
