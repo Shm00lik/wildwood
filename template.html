@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wildwood</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0f0b;color:#fff;font:15px/1.4 system-ui,sans-serif}
+canvas#c{display:block;width:100vw;height:100vh}
+.o{position:fixed;pointer-events:none;text-shadow:0 1px 4px #000}
+#top{top:10px;left:0;right:0;text-align:center;font-weight:800;font-size:22px}
+#hp{left:24px;bottom:18px;font-size:40px;font-weight:800}
+#ammo{right:24px;bottom:18px;font-size:34px;font-weight:800;text-align:right}
+#map{right:14px;top:48px;border-radius:50%;background:#0008;border:1px solid #fff5}
+#cross{left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:2px;box-shadow:0 -11px 0 -1px #fff,0 11px 0 -1px #fff,-11px 0 0 -1px #fff,11px 0 0 -1px #fff}
+#hit{left:50%;top:50%;transform:translate(-50%,-50%);font-size:34px;opacity:0}
+#hurt{inset:0;box-shadow:inset 0 0 140px 40px #a00;opacity:0}
+#banner{top:28%;left:0;right:0;text-align:center;font-size:46px;font-weight:900}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:#08100ac8;text-align:center;padding:16px}
+#menu h1{margin:0;font-size:50px;letter-spacing:8px}
+#menu{overflow:auto;justify-content:safe center}
+[hidden]{display:none!important}
+.row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center}
+button:focus-visible,input:focus-visible{outline:3px solid #ffd23f}
+a{color:#cfe0b8;pointer-events:auto}
+input{font:800 22px system-ui;width:6.5em;text-align:center;text-transform:uppercase;padding:7px;border:1px solid #fff8;border-radius:4px;background:#000a;color:#fff}
+#roomcode{font-size:44px;font-weight:900;letter-spacing:10px}
+.small{font-size:13px;opacity:.85;max-width:640px}
+button{font:700 17px system-ui;padding:10px 20px;border:1px solid #fff8;border-radius:4px;background:#2c3b2c;color:#fff;cursor:pointer}
+button:disabled{opacity:.4}
+</style></head><body>
+<canvas id="c" aria-label="Game view"></canvas>
+<div class="o" id="hurt"></div><div class="o" id="cross"></div><div class="o" id="hit">&#x2715;</div>
+<div class="o" id="top"></div><canvas class="o" id="map" width="150" height="150" aria-label="Map of your team and the zone"></canvas>
+<div class="o" id="hp"></div><div class="o" id="ammo"></div><div class="o" id="banner" aria-live="polite"></div>
+<div id="menu"><h1>WILDWOOD</h1><div id="load" role="status">Loading the forest...</div>
+<div class="row" id="rules" hidden><button id="mode"></button><button id="size"></button><button id="time"></button></div>
+<div class="row" id="home" hidden><button id="play">Play with bots</button><button id="hostb">Host online game</button><input id="code" maxlength="5" placeholder="CODE" aria-label="Room code"><button id="joinb">Join</button><button id="watch">Watch bots</button></div>
+<div class="row"><button id="quality"></button></div>
+<div id="lobby" hidden><div>Room code</div><div id="roomcode"></div><div id="roster" aria-live="polite"></div>
+<div class="row"><button id="copy">Copy invite link</button><button id="team">Switch team</button><button id="go">Start match</button><button id="leave">Leave room</button></div></div>
+<div class="row" id="paused" hidden><button id="resume">Resume</button><button id="quit">Quit</button></div>
+<div class="small">WASD move &middot; mouse look &middot; left click shoot &middot; right click aim &middot; Space jump &middot; C crouch (while sprinting: slide) &middot; Shift sprint &middot; Q swap weapon &middot; G grenade &middot; R reload &middot; Esc menu</div>
+<div class="small">Xbox: sticks &middot; RT shoot &middot; LT aim &middot; A jump &middot; B crouch &middot; X reload &middot; Y swap &middot; RB grenade &middot; LS sprint &middot; Menu button pause &middot; d-pad and A in menus</div>
+<div class="small">Scans and sky from <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a> &middot; soldier by Quaternius (CC0) &middot; three.js, ez-tree, Trystero (MIT) &middot; simulation written in Blood</div>
+<div class="small">Crouch inside a bush to vanish. Gunfire sends birds up and gives you away. Storms cut how far anyone can see.</div></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/","@dgreenheck/ez-tree":"https://cdn.jsdelivr.net/npm/@dgreenheck/ez-tree@1.1.0/build/ez-tree.es.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
+import {clone} from 'three/addons/utils/SkeletonUtils.js';
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {ShaderPass} from 'three/addons/postprocessing/ShaderPass.js';
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
+import {Tree} from '@dgreenheck/ez-tree';
+
+const $ = id => document.getElementById(id);
+const bytes = Uint8Array.from(atob('__WASM__'), c => c.charCodeAt(0));
+/*__NET__*/
+const {instance: {exports: w}} = await WebAssembly.instantiate(bytes, {});
+// Offsets mirror main.blood.
+const U0 = 32, US = 32, UNITS = 12, G0 = 416, P0 = 576, T0 = 4076, SIDE = 97, N = T0 + SIDE * SIDE, WATER = -1.1;
+const sp = w.blood_alloc(N * 4, 16) >>> 0, ip = w.blood_alloc(576, 16) >>> 0;
+const state = () => new Float32Array(w.memory.buffer, sp, N);
+// The room code alone fixes the forest, so it is known before anyone connects.
+const clean = text => (text || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
+const params = new URLSearchParams(location.search), code = clean(params.get('room'));
+let hosting = params.has('host');
+const seed = code ? [...code].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 1000003, 7) : Math.floor(Math.random() * 1e9);
+w.init(sp, N, seed, 0, 0, 4);
+const sim = {state, step: (inputs, humans) => { new Float32Array(w.memory.buffer, ip, 144).set(inputs); w.step(sp, N, ip, 144, humans); }};
+const ground = (x, z) => { const s = state(), gx = Math.min(95.999, Math.max(0, x + 48)), gz = Math.min(95.999, Math.max(0, z + 48));
+  const ix = Math.floor(gx), iz = Math.floor(gz), k = T0 + iz * SIDE + ix, a = gx - ix, b = gz - iz;
+  return (s[k] * (1 - a) + s[k + 1] * a) * (1 - b) + (s[k + SIDE] * (1 - a) + s[k + SIDE + 1] * a) * b; };
+
+const cv = $('c');
+const R = new THREE.WebGLRenderer({canvas: cv, powerPreference: 'high-performance'});
+R.setPixelRatio(Math.min(devicePixelRatio, 1.25)); R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFSoftShadowMap;
+R.toneMapping = THREE.ACESFilmicToneMapping;
+const scene = new THREE.Scene(); scene.fog = new THREE.FogExp2('#b4c3b0', 0.013);
+const cam = new THREE.PerspectiveCamera(74, 16 / 9, 0.03, 600); cam.rotation.order = 'YXZ'; scene.add(cam);
+const sun = new THREE.DirectionalLight('#ffd69a', 3.6); sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.05;
+Object.assign(sun.shadow.camera, {left: -32, right: 32, top: 32, bottom: -32, far: 160}); scene.add(sun, sun.target);
+const hemi = new THREE.HemisphereLight('#cfe4ff', '#6b6a3c', 1.25); scene.add(hemi);
+
+const PH = 'https://dl.polyhaven.org/file/ph-assets';
+// Poly Haven keeps a model's textures in a different folder from the one its .gltf names.
+const manager = new THREE.LoadingManager();
+manager.setURLModifier(u => u.replace(/\/Models\/gltf\/1k\/([^/]+)\/textures\//, '/Models/jpg/1k/$1/'));
+const tl = new THREE.TextureLoader(), gl = new GLTFLoader(manager);
+const model = async name => (await gl.loadAsync(`${PH}/Models/gltf/1k/${name}/${name}_1k.gltf`)).scene;
+// Builds one photographic spray of foliage from the twigs or leaves on a scanned tree's texture sheet.
+async function spray(id, part, crops, count, fan) {
+  const img = kind => new THREE.ImageLoader().setCrossOrigin('anonymous').loadAsync(`${PH}/Models/jpg/1k/${id}/${id}_${part}_${kind}_1k.jpg`);
+  const [diff, mask] = await Promise.all([img('diff'), img('alpha')]);
+  const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d', {willReadFrequently: true})]; };
+  const sheets = crops.map(([x0, y0, x1, y1]) => {
+    const w = Math.round((x1 - x0) * diff.width), h = Math.round((y1 - y0) * diff.height), [c, g] = canvas(w, h), [, m] = canvas(w, h);
+    g.drawImage(diff, x0 * diff.width, y0 * diff.height, w, h, 0, 0, w, h); m.drawImage(mask, x0 * mask.width, y0 * mask.height, w, h, 0, 0, w, h);
+    const px = g.getImageData(0, 0, w, h), a = m.getImageData(0, 0, w, h).data;
+    for (let i = 0; i < a.length; i += 4) px.data[i + 3] = a[i];
+    g.putImageData(px, 0, 0); return c;
+  });
+  const S = 512, [, g] = canvas(S, S);
+  let r = 11; const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < count; i++) {
+    const s = sheets[i % sheets.length], up = i / count, h = S * (fan ? 0.46 : 0.24) * (0.75 + rnd() * 0.5), w = h * s.width / s.height;
+    g.save(); g.translate(S / 2 + (rnd() - 0.5) * S * (fan ? 0.35 : 0.55), S * (1 - up * (fan ? 0.5 : 0.68)));
+    g.rotate((rnd() - 0.5) * (fan ? 2.4 : 2.9)); g.filter = `brightness(${0.75 + rnd() * 0.6})`;
+    g.drawImage(s, -w / 2, -h, w, h); g.restore();
+  }
+  const px = g.getImageData(0, 0, S, S).data, sum = [0, 0, 0]; let n = 0;
+  for (let i = 0; i < px.length; i += 4) if (px[i + 3] > 200) { sum[0] += px[i]; sum[1] += px[i + 1]; sum[2] += px[i + 2]; n++; }
+  // Clear pixels take the average colour so distant mipmaps do not turn black at the edges.
+  const out = new Uint8Array(px.length);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const i = (y * S + x) * 4, o = ((S - 1 - y) * S + x) * 4, clear = px[i + 3] < 24;
+    for (let k = 0; k < 3; k++) out[o + k] = clear ? sum[k] / n : px[i + k];
+    out[o + 3] = px[i + 3];
+  }
+  const tx = new THREE.DataTexture(out, S, S); tx.colorSpace = THREE.SRGBColorSpace; tx.generateMipmaps = true;
+  tx.minFilter = THREE.LinearMipmapLinearFilter; tx.magFilter = THREE.LinearFilter; tx.anisotropy = 4; tx.needsUpdate = true;
+  return tx;
+}
+const tex = async (url, rep, color) => { const t = await tl.loadAsync(url); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rep, rep); t.anisotropy = 8; if (color) t.colorSpace = THREE.SRGBColorSpace; return t; };
+const soil = (kind, color) => tex(`${PH}/Textures/jpg/1k/forrest_ground_01/forrest_ground_01_${kind}_1k.jpg`, 36, color);
+
+// Everything green sways; the further a vertex is from its root, the more it moves.
+const wind = {value: 0}, gust = {value: 1};
+function sway(mat, amount, height) {
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uTime = wind; sh.uniforms.uGust = gust;
+    sh.vertexShader = 'uniform float uTime, uGust;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        float ph = instanceMatrix[3].x * 0.37 + instanceMatrix[3].z * 0.53;
+      #else
+        float ph = 0.0;
+      #endif
+      float bend = clamp(position.y / ${height.toFixed(1)}, 0.0, 1.0);
+      transformed.x += sin(uTime * 1.7 + ph + position.y * 0.4) * ${amount.toFixed(3)} * bend * uGust;
+      transformed.z += cos(uTime * 1.3 + ph + position.x * 0.6) * ${(amount * 0.7).toFixed(3)} * bend * uGust;`);
+  };
+  const compile = mat.onBeforeCompile;
+  // Leaves right against the eye dissolve, so standing in a bush does not blank the screen.
+  mat.onBeforeCompile = sh => { compile(sh); sh.fragmentShader = sh.fragmentShader.replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
+    if (length(vViewPosition) - 0.35 < fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 1.3) discard;`); };
+  mat.customProgramCacheKey = () => `sway${amount}${height}`;
+  return mat;
+}
+
+const dummy = new THREE.Object3D(), nearby = [];
+// Instanced in map quadrants so trees behind you are skipped entirely.
+function scatter(geo, mat, spots, shadow = true, size = 32, near = 0) {
+  const cells = new Map();
+  for (const p of spots) { const k = `${Math.floor(p.x / size)},${Math.floor(p.z / size)}`; (cells.get(k) ?? cells.set(k, []).get(k)).push(p); }
+  for (const list of cells.values()) {
+    const m = new THREE.InstancedMesh(geo, mat, list.length);
+    list.forEach((p, i) => { dummy.position.set(p.x, p.y, p.z); dummy.rotation.set(0, p.r, 0); dummy.scale.setScalar(p.s); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix); if (p.c) m.setColorAt(i, p.c); });
+    m.castShadow = shadow; m.receiveShadow = true; m.computeBoundingSphere(); scene.add(m);
+    // Detail plants only exist around the camera.
+    if (near) nearby.push({m, near, full: list.length});
+  }
+}
+
+function grow(preset, seedNo, height, leafScale) {
+  const t = new Tree(); t.loadPreset(preset); t.options.seed = seedNo;
+  const o = t.options;
+  for (const k of Object.keys(o.branch.sections)) o.branch.sections[k] = Math.max(3, Math.round(o.branch.sections[k] * 0.5));
+  for (const k of Object.keys(o.branch.segments)) o.branch.segments[k] = Math.max(3, Math.round(o.branch.segments[k] * 0.6));
+  o.leaves.size *= leafScale;
+  t.generate();
+  const parts = [t.branchesMesh.geometry, t.leavesMesh.geometry], box = new THREE.Box3();
+  for (const g of parts) { g.computeBoundingBox(); box.union(g.boundingBox); }
+  const k = height / (box.max.y - box.min.y);
+  for (const g of parts) g.scale(k, k, k);
+  return {bark: t.branchesMesh, leaf: t.leavesMesh};
+}
+
+async function build() {
+  const sky = await new RGBELoader().loadAsync(`${PH}/HDRIs/hdr/2k/kloofendal_48d_partly_cloudy_puresky_2k.hdr`);
+  sky.mapping = THREE.EquirectangularReflectionMapping; scene.environment = scene.background = sky; scene.environmentIntensity = 0.55;
+  const [map, normalMap, arm, rocks, ferns, stump, rifle, pistol, soldierGlb, water] = await Promise.all([
+    soil('diff', true), soil('nor_gl'), soil('arm'), model('rock_moss_set_01'), model('fern_02'), model('tree_stump_01'),
+    model('bolt_action_rifle_7_62'), model('service_pistol'),
+    gl.parseAsync(Uint8Array.from(atob('__SOLDIER__'), c => c.charCodeAt(0)).buffer, ''),
+    tex('https://cdn.jsdelivr.net/gh/mrdoob/three.js@r170/examples/textures/waternormals.jpg', 14)]);
+  const ph = (id, kind, color, rep) => tex(`${PH}/Textures/jpg/1k/${id}/${id}_${kind}_1k.jpg`, rep, color);
+  const leafCrops = [[0.02, 0.02, 0.16, 0.41], [0.17, 0.02, 0.33, 0.41], [0.36, 0.02, 0.5, 0.41], [0.52, 0.02, 0.66, 0.41], [0.69, 0.02, 0.83, 0.41]];
+  const [fir, broad, litter, pineBark, pineNormal, oakBark, oakNormal, ...plants] = await Promise.all([
+    spray('fir_tree_01', 'twig', [[0.2, 0.04, 0.43, 0.32], [0.65, 0.04, 0.95, 0.38], [0.3, 0.4, 0.6, 0.77], [0.62, 0.46, 0.96, 0.83]], 16, true),
+    spray('island_tree_02', 'leaves', leafCrops, 70, false),
+    ph('forest_leaves_02', 'diffuse', true, 44).catch(() => ph('forest_leaves_02', 'diff', true, 44)),
+    ph('pine_bark', 'diff', true, 1), ph('pine_bark', 'nor_gl', false, 1), ph('bark_brown_02', 'diff', true, 1), ph('bark_brown_02', 'nor_gl', false, 1),
+    model('grass_medium_01'), model('grass_medium_02'), model('shrub_sorrel_01'), model('weed_plant_02'), model('nettle_plant')]);
+  const s = state();
+
+  // Terrain straight from Blood's heightmap, with distant hills past the play area.
+  const terrain = new THREE.PlaneGeometry(192, 192, 192, 192); terrain.rotateX(-Math.PI / 2);
+  const pos = terrain.attributes.position, colors = [], shadeMix = [], tint = new THREE.Color(), trunks = [];
+  for (let i = 0; i < s[5]; i++) { const p = P0 + i * 5; if (s[p + 4] < 3) trunks.push([s[p], s[p + 1]]); }
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i), out = Math.max(0, Math.max(Math.abs(x), Math.abs(z)) - 47);
+    const y = ground(x, z) + out * 0.22 + Math.sin(x * 0.11) * Math.sin(z * 0.09) * out * 0.12;
+    pos.setY(i, y);
+    const patch = Math.sin(x * 0.23 + z * 0.11) * Math.sin(z * 0.19 - x * 0.07);
+    tint.setRGB(0.27, 0.42, 0.17).lerp(new THREE.Color(0.48, 0.45, 0.28), patch * 0.5 + 0.5);
+    if (y < WATER + 0.35) tint.setRGB(0.55, 0.5, 0.42);
+    let cover = 0;
+    for (const [tx, tz] of trunks) { const d = (x - tx) ** 2 + (z - tz) ** 2; if (d < 12) cover = Math.max(cover, 1 - d / 12); }
+    if (out > 0) cover = 0.6;
+    tint.multiplyScalar(1 - cover * 0.25);
+    colors.push(tint.r, tint.g, tint.b); shadeMix.push(Math.min(1, cover * 1.5 + Math.max(0, patch) * 0.6));
+  }
+  terrain.setAttribute('litter', new THREE.Float32BufferAttribute(shadeMix, 1));
+  terrain.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3)); terrain.computeVertexNormals();
+  const floor = new THREE.Mesh(terrain, new THREE.MeshStandardMaterial({map, normalMap, roughnessMap: arm, vertexColors: true})); floor.receiveShadow = true; scene.add(floor);
+  floor.material.onBeforeCompile = sh => {
+    sh.uniforms.litterMap = {value: litter};
+    sh.vertexShader = 'attribute float litter; varying float vLitter;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vLitter = litter;');
+    sh.fragmentShader = 'uniform sampler2D litterMap; varying float vLitter;\n' + sh.fragmentShader.replace('#include <map_fragment>',
+      'vec4 soilColor = texture2D(map, vMapUv); vec4 leafColor = texture2D(litterMap, vMapUv * 1.22); diffuseColor *= mix(soilColor, leafColor, vLitter);');
+  };
+  const stream = new THREE.Mesh(new THREE.PlaneGeometry(192, 70), new THREE.MeshStandardMaterial({color: '#33564e', metalness: 0.6, roughness: 0.08, normalMap: water, normalScale: new THREE.Vector2(0.45, 0.45), transparent: true, opacity: 0.82}));
+  stream.rotation.x = -Math.PI / 2; stream.position.y = WATER; scene.add(stream);
+
+  // Trees, rocks, bushes, ferns and stumps exactly where Blood put them.
+  const kinds = [[], [], [], [], [], [], []];
+  for (let i = 0; i < s[5]; i++) {
+    const p = P0 + i * 5, x = s[p], z = s[p + 1];
+    kinds[s[p + 4]].push({x, z, y: ground(x, z) - 0.08, r: (x * 13.7 + z * 7.3) % 6.28, radius: s[p + 2], s: 0.85 + Math.abs(Math.sin(x * 3.1 + z)) * 0.35});
+  }
+  // A wall of extra trees beyond the border, for depth.
+  for (let i = 0; i < 260; i++) {
+    const a = i * 2.39996, d = 52 + (i % 37);
+    const x = Math.cos(a) * d * 1.1, z = Math.sin(a) * d * 1.1, out = Math.max(0, Math.max(Math.abs(x), Math.abs(z)) - 47);
+    kinds[i % 3 === 0 ? 1 : 0].push({x, z, y: ground(x, z) + out * 0.22 - 0.4, r: a, s: 1 + (i % 5) * 0.12});
+  }
+  const foliage = (map, color, amount, height) => sway(new THREE.MeshStandardMaterial({map, color, alphaTest: 0.35, side: THREE.DoubleSide, roughness: 0.8, emissive: color, emissiveMap: map, emissiveIntensity: 0.16}), amount, height);
+  const species = [['Pine Medium', 12, fir, '#cfe0b8', pineBark, pineNormal, 1.9], ['Oak Medium', 9, broad, '#d6e6a8', oakBark, oakNormal, 1.35], ['Aspen Medium', 10, broad, '#f0e27a', null, null, 1.3]];
+  species.forEach(([preset, height, leafMap, color, barkMap, barkNormal, leafScale], kind) => {
+    for (let v = 0; v < 2; v++) {
+      const {bark, leaf} = grow(preset, 100 + kind * 10 + v * 7, height, leafScale), spots = kinds[kind].filter((_, i) => i % 2 === v);
+      const bm = bark.material;
+      if (barkMap) for (const x of [barkMap, barkNormal]) x.repeat.set(1, 0.35);
+      scatter(bark.geometry, sway(new THREE.MeshStandardMaterial({map: barkMap ?? bm.map, normalMap: barkNormal ?? bm.normalMap, color: barkMap ? '#b8ada0' : bm.color, roughness: 1}), 0.12, height), spots);
+      scatter(leaf.geometry, foliage(leafMap, color, 0.22, height), spots);
+    }
+  });
+  const bush = grow('Bush 1', 5, 1.7, 1.4);
+  scatter(bush.leaf.geometry, foliage(broad, '#c4d890', 0.1, 1.7), kinds[4]);
+  scatter(bush.bark.geometry, new THREE.MeshStandardMaterial({map: oakBark}), kinds[4], false);
+
+  // Scanned models: bake each mesh to its own origin, then instance it at a given size.
+  const parts = (root, fit) => { const out = []; root.updateMatrixWorld(true); root.traverse(o => { if (!o.isMesh) return;
+    const g = o.geometry.clone(); g.computeBoundingBox(); const c = g.boundingBox.getCenter(new THREE.Vector3()), size = g.boundingBox.getSize(new THREE.Vector3());
+    g.translate(-c.x, -g.boundingBox.min.y, -c.z); const k = fit ? fit / Math.max(size.x, size.z) : 1; g.scale(k, k, k); out.push([g, o.material]); }); return out; };
+  parts(rocks, 2).forEach(([g, m], v, all) => scatter(g, m, kinds[3].filter((_, i) => i % all.length === v).map(p => ({...p, s: p.radius * 1.08, y: p.y - 0.15}))));
+  parts(stump, 1.3).forEach(([g, m]) => scatter(g, m, kinds[6]));
+  parts(ferns, 1.1).forEach(([g, m], v, all) => { m.alphaTest = 0.4; scatter(g, sway(m, 0.06, 0.8), kinds[5].filter((_, i) => i % all.length === v), false); });
+
+  let r = 7;
+  const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  const spotsNear = (count, around) => { const out = []; while (out.length < count) {
+    let x = rnd() * 96 - 48, z = rnd() * 96 - 48;
+    if (around) { const [tx, tz] = trunks[Math.floor(rnd() * trunks.length)]; x = tx + (rnd() - 0.5) * 4; z = tz + (rnd() - 0.5) * 4; }
+    const y = ground(x, z); if (y < WATER + 0.25) continue;
+    out.push({x, y: y - 0.03, z, r: rnd() * 6.28, s: 0.7 + rnd() * 0.7, c: new THREE.Color().setHSL(0.17 + rnd() * 0.12, 0.35, 0.68 + rnd() * 0.25)});
+  } return out; };
+  const big = (list, k) => list.map(p => ({...p, s: p.s * k}));
+  const [grassA, grassB, sorrel, weed, nettle] = plants;
+  const lay = (root, spots, height, near, amount, most = 3200) => {
+    // Keep the meshes with enough detail to read as a plant and not so much that thousands stall the card.
+    const list = parts(root, 0).filter(([g]) => { const n = g.index.count / 3; return n > 100 && n < most; });
+    list.forEach(([g, m], v) => { const mat = m.clone(); mat.transparent = false; mat.alphaTest = 0.22; mat.side = THREE.DoubleSide; mat.depthWrite = true;
+      mat.emissive = new THREE.Color('#ffffff'); mat.emissiveMap = mat.map; mat.emissiveIntensity = 0.28; mat.normalMap = null; mat.roughness = 1;
+      scatter(g, sway(mat, amount, height), spots.filter((_, i) => i % list.length === v), false, 12, near); });
+  };
+  lay(grassA, big(spotsNear(9000), 2.1), 0.5, 24, 0.05, 1300);
+  lay(grassB, big(spotsNear(7000), 2.0), 0.5, 24, 0.05, 1300);
+  lay(sorrel, spotsNear(2200, true), 0.2, 22, 0.02);
+  lay(weed, big(spotsNear(600, true), 0.75), 0.5, 34, 0.04);
+  lay(nettle, spotsNear(350, true), 0.8, 40, 0.05);
+  const blade = [], shade = [], idx = [];
+  for (let b = 0; b < 7; b++) {
+    const a = b * 0.9, cx = Math.cos(a) * 0.08, cz = Math.sin(a * 1.7) * 0.08, lean = Math.cos(a * 2.3) * 0.09, h = 0.1 + (b % 3) * 0.05, n = blade.length / 3;
+    blade.push(cx - 0.007, 0, cz, cx + 0.007, 0, cz, cx + lean, h, cz + lean * 0.6); shade.push(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.2, 1.25, 1); idx.push(n, n + 1, n + 2);
+  }
+  const tuft = new THREE.BufferGeometry(); tuft.setIndex(idx); tuft.setAttribute('position', new THREE.Float32BufferAttribute(blade, 3)); tuft.setAttribute('color', new THREE.Float32BufferAttribute(shade, 3));
+  tuft.setAttribute('normal', new THREE.Float32BufferAttribute(blade.map((_, i) => i % 3 === 1 ? 1 : 0), 3));
+  const fill = spotsNear(22000); for (const p of fill) p.c.setHSL(0.2 + rnd() * 0.07, 0.4, 0.2 + rnd() * 0.12);
+  scatter(tuft, sway(new THREE.MeshStandardMaterial({vertexColors: true, side: THREE.DoubleSide, roughness: 1}), 0.07, 0.2), fill, false, 24, 60);
+  return {rifle, pistol, soldierGlb, water};
+}
+
+const {rifle, pistol, soldierGlb, water} = await build();
+
+// Point a weapon's long axis away from the camera and give it a real-world length.
+function fit(src, length) {
+  const inner = src.clone(), size = new THREE.Box3().setFromObject(inner).getSize(new THREE.Vector3());
+  const long = size.x > size.z ? 'x' : 'z', g = new THREE.Group(), turn = new THREE.Group(); g.add(turn); turn.add(inner);
+  inner.position.sub(new THREE.Box3().setFromObject(inner).getCenter(new THREE.Vector3()));
+  turn.scale.setScalar(length / size[long]); turn.rotation.y = long === 'x' ? Math.PI / 2 : 0;
+  return g;
+}
+// The pistol file holds spare parts laid out beside the assembled gun.
+const spares = []; pistol.traverse(o => { if (/_b$|magazine|bullet/.test(o.name)) spares.push(o); }); spares.forEach(o => o.removeFromParent());
+const guns = [fit(rifle, 1.1), fit(pistol, 0.22)]; guns.forEach(g => cam.add(g));
+const flash = new THREE.PointLight('#ffb45a', 0, 10); flash.position.set(0.16, -0.11, -1.1); cam.add(flash);
+const spark = new THREE.Mesh(new THREE.SphereGeometry(0.03, 8, 6), new THREE.MeshBasicMaterial({color: new THREE.Color(14, 7, 2)})); cam.add(spark);
+
+// Disruptive camouflage drawn in the shader: the model has flat colours and no texture.
+function camo(material, shades) {
+  const u = {value: shades.map(c => new THREE.Color(c))};
+  material.onBeforeCompile = sh => {
+    sh.uniforms.shades = u;
+    sh.vertexShader = 'varying vec3 vRest;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vRest = position;');
+    sh.fragmentShader = `uniform vec3 shades[3]; varying vec3 vRest;
+      float h(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+      float n(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(mix(h(i), h(i + vec3(1,0,0)), f.x), mix(h(i + vec3(0,1,0)), h(i + vec3(1,1,0)), f.x), f.y),
+                   mix(mix(h(i + vec3(0,0,1)), h(i + vec3(1,0,1)), f.x), mix(h(i + vec3(0,1,1)), h(i + vec3(1,1,1)), f.x), f.y), f.z); }
+      ` + sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      vec3 q = vRest * size;
+      float a = n(q) + n(q * 2.7) * 0.4, b = n(q + 31.0) + n(q * 3.1) * 0.4;
+      diffuseColor.rgb = a > 0.82 ? shades[0] : b > 0.78 ? shades[1] : shades[2];
+      diffuseColor.rgb *= 0.85 + n(q * 14.0) * 0.3;`);
+  };
+  material.customProgramCacheKey = () => 'camo';
+  return u;
+}
+const TONES = {blue: ['#1d2630', '#4a6076', '#394656'], red: ['#3a1f17', '#8a6a45', '#63503a']};
+// Scale the pattern from the model's own units to about 10 cm patches.
+const rest = new THREE.Box3(); soldierGlb.scene.traverse(o => { if (o.isMesh) { o.geometry.computeBoundingBox(); rest.union(o.geometry.boundingBox); } });
+const camoScale = (11 * 1.8 / Math.max(...rest.getSize(new THREE.Vector3()).toArray())).toFixed(3);
+const soldiers = [...Array(UNITS)].map(() => {
+  const root = new THREE.Group(), body = clone(soldierGlb.scene), skins = []; root.add(body); scene.add(root);
+  body.traverse(o => { if (!o.isMesh) return; o.castShadow = true; o.frustumCulled = false; o.material = o.material.clone(); o.material.metalness = 0; o.material.roughness = 0.9;
+    if (o.material.name === 'Swat') { const u = camo(o.material, TONES.blue); skins.push(u); const compile = o.material.onBeforeCompile; o.material.onBeforeCompile = sh => { compile(sh); sh.fragmentShader = sh.fragmentShader.replace('vRest * size', `vRest * ${camoScale}`); }; } });
+  body.updateMatrixWorld(true);
+  const height = new THREE.Box3().setFromObject(body, true).getSize(new THREE.Vector3()).y;
+  body.scale.multiplyScalar(1.82 / height); body.rotation.y = Math.PI;
+  const tag = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.16, 4), new THREE.MeshBasicMaterial({color: '#4aa8ff'})); tag.rotation.x = Math.PI; tag.position.y = 2.15; root.add(tag);
+  const held = fit(rifle, 0.95); root.add(held);
+  const mixer = new THREE.AnimationMixer(body), acts = {};
+  for (const clip of soldierGlb.animations) acts[clip.name.split('|').pop()] = mixer.clipAction(clip);
+  acts.Death.setLoop(THREE.LoopOnce); acts.Death.clampWhenFinished = true;
+  const hand = body.getObjectByName('WristR') ?? body.getObjectByName('Wrist.R');
+  const head = body.getObjectByName('Head');
+  return {root, body, hand, head, mixer, acts, held, skins, tag, clip: null, x: 0, z: 0, mx: 0, mz: 0, fired: -1000};
+});
+function pose(o, name) {
+  if (o.clip === name) return;
+  const next = o.acts[name].reset().play();
+  if (o.clip) next.crossFadeFrom(o.acts[o.clip], 0.15);
+  o.clip = name;
+}
+// Picks the clip from what the soldier is doing; the direction comes from how it actually moved.
+function animate(o, u, s, t, dt) {
+  const alive = s[u + 5] > 0, speed = s[u + 19], yawNow = s[u + 3];
+  o.mx += (s[u] - o.x - o.mx) * 0.3; o.mz += (s[u + 2] - o.z - o.mz) * 0.3; o.x = s[u]; o.z = s[u + 2];
+  const ahead = -Math.sin(yawNow) * o.mx - Math.cos(yawNow) * o.mz, side = Math.cos(yawNow) * o.mx - Math.sin(yawNow) * o.mz;
+  const firing = s[u + 13] > 0 && t - s[u + 13] >= 0 && t - s[u + 13] < 45;
+  pose(o, !alive ? 'Death' : speed < 0.3 ? (firing ? 'Idle_Gun_Shoot' : 'Idle_Gun_Pointing')
+    : Math.abs(side) > Math.abs(ahead) ? (side > 0 ? 'Run_Right' : 'Run_Left') : ahead < 0 ? 'Run_Back' : speed < 2.5 ? 'Walk' : firing ? 'Run_Shoot' : 'Run');
+  o.mixer.update(dt);
+  o.head.scale.setScalar(0.84);
+  o.held.visible = alive;
+  if (alive) { o.root.updateMatrixWorld(true); o.hand.getWorldPosition(o.held.position); o.root.worldToLocal(o.held.position); o.held.position.z -= 0.18; o.held.position.y += 0.04; }
+}
+const tracers = [...Array(UNITS)].map(() => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
+  new THREE.LineBasicMaterial({color: new THREE.Color(6, 4, 1.5), transparent: true})); l.frustumCulled = false; scene.add(l); return l; });
+const nades = [...Array(16)].map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), new THREE.MeshStandardMaterial({color: '#2e3b22', metalness: 0.5, roughness: 0.4})); m.castShadow = true; scene.add(m);
+  const boom = new THREE.Group(), fire = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 2), new THREE.MeshBasicMaterial({color: new THREE.Color(9, 3.5, 0.8), transparent: true})), light = new THREE.PointLight('#ff9a3c', 0, 24);
+  const bits = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([...Array(360)].map((_, i) => Math.sin(i * 12.9898) * (i % 3 === 1 ? 0.8 : 1)), 3)), new THREE.PointsMaterial({color: '#3a2c1a', size: 0.14, transparent: true}));
+  boom.add(fire, light, bits); boom.visible = false; scene.add(boom); return {m, boom, fire, light, bits, seen: 0}; });
+// Sixteen always-on point lights would be slow; only the burning ones are lit.
+for (const n of nades) n.boom.remove(n.light);
+const blasts = [0, 1].map(() => { const l = new THREE.PointLight('#ff9a3c', 0, 24); scene.add(l); return l; });
+const zone = new THREE.Mesh(new THREE.CylinderGeometry(5, 5, 14, 96, 1, true), new THREE.MeshBasicMaterial({color: '#ffffff', transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false})); scene.add(zone);
+
+// A flock that bursts up where shots are fired.
+const wing = new THREE.BufferGeometry(); wing.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, -0.08, 0.42, 0.06, 0.04, 0, 0, 0.1, 0, 0, 0.1, -0.42, 0.06, 0.04, 0, 0, -0.08], 3));
+const birds = new THREE.InstancedMesh(wing, new THREE.MeshBasicMaterial({color: '#15130f', side: THREE.DoubleSide}), 36); birds.frustumCulled = false; scene.add(birds);
+const DROPS = 2500, rainPos = new Float32Array(DROPS * 6);
+const rain = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(rainPos, 3)), new THREE.LineBasicMaterial({color: '#cfe0ee', transparent: true, opacity: 0.35})); rain.frustumCulled = false; scene.add(rain);
+const drops = [...Array(DROPS)].map(() => [Math.random() * 40 - 20, Math.random() * 18, Math.random() * 40 - 20]);
+
+const target = new THREE.WebGLRenderTarget(1, 1, {samples: 4, type: THREE.HalfFloatType});
+const composer = new EffectComposer(R, target);
+composer.addPass(new RenderPass(scene, cam));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 0.25, 0.45, 1.15));
+const shafts = new ShaderPass({
+  uniforms: {tDiffuse: {value: null}, sunAt: {value: new THREE.Vector2(0.5, 1)}, power: {value: 0}},
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 sunAt; uniform float power; varying vec2 vUv;
+    void main() {
+      vec4 base = texture2D(tDiffuse, vUv); vec2 uv = vUv, stepUv = (sunAt - vUv) / 40.0; float light = 0.0, w = 1.0;
+      for (int i = 0; i < 40; i++) { uv += stepUv; vec3 c = texture2D(tDiffuse, clamp(uv, 0.0, 1.0)).rgb; light += max(0.0, dot(c, vec3(0.3, 0.5, 0.2)) - 0.55) * w; w *= 0.95; }
+      float fade = 1.0 - smoothstep(0.2, 1.1, distance(vUv, sunAt));
+      vec2 q = vUv - 0.5;
+      gl_FragColor = vec4((base.rgb + vec3(1.0, 0.86, 0.6) * light * 0.06 * power * fade) * (1.0 - dot(q, q) * 0.45), 1.0);
+    }`});
+composer.addPass(shafts);
+composer.addPass(new OutputPass());
+// Graphics levels; Auto steps down while the frame rate stays low.
+const LEVELS = [{name: 'High', ratio: 1.25, bloom: true, shafts: true, shadows: true, grass: 1, reach: 1},
+  {name: 'Medium', ratio: 1, bloom: false, shafts: true, shadows: true, grass: 0.6, reach: 0.8},
+  {name: 'Low', ratio: 0.75, bloom: false, shafts: false, shadows: false, grass: 0.3, reach: 0.65}];
+let chosen = localStorage.getItem('wildwood-graphics') ?? 'Auto', level = LEVELS[0], slow = 0;
+function graphics(next) {
+  level = next;
+  const ratio = Math.min(devicePixelRatio, level.ratio);
+  R.setPixelRatio(ratio); composer.setPixelRatio(ratio);
+  composer.passes[1].enabled = level.bloom; shafts.enabled = level.shafts; sun.castShadow = level.shadows;
+  for (const n of nearby) n.m.count = Math.floor(n.full * level.grass);
+}
+const resize = () => { R.setSize(innerWidth, innerHeight, false); composer.setSize(innerWidth, innerHeight); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); };
+addEventListener('resize', resize); resize();
+graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]);
+
+const MODES = ['Team Deathmatch', 'Moving Zone', 'Battle Royale', 'Free For All'], SIZES = [2, 3, 4, 5, 6], TIMES = [4, 8, 12, 0];
+const rules = {mode: 0, size: 4, time: 4};
+let yaw = 0, pitch = 0, firing = false, aiming = false, clicked = false, playing = false, paused = false, demo = false, recoil = 0, seenShot = -1000;
+let my = 0, net = null, room = null, roster = new Map(), hostId = null, sendState = null, sendLobby = null, running = false, message = '', hostGone = null, heard = 0, players = [];
+let ac = null, noise = null, rainGain = null;
+const keys = new Set();
+function burst(volume, cutoff, length) {
+  if (!ac) return;
+  const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  src.buffer = noise; f.type = 'lowpass'; f.frequency.value = cutoff;
+  g.gain.setValueAtTime(volume, ac.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + length);
+  src.connect(f).connect(g).connect(ac.destination); src.start(0, 0, length);
+}
+function audio() {
+  if (ac) return;
+  ac = new AudioContext(); noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+  const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const bed = (cutoff, level) => { const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(); src.buffer = noise; src.loop = true; f.type = 'lowpass'; f.frequency.value = cutoff; g.gain.value = level; src.connect(f).connect(g).connect(ac.destination); src.start(); return g; };
+  bed(350, 0.05); rainGain = bed(3500, 0);
+}
+const ticksFor = () => rules.time * 3600;
+const face = () => { const u = U0 + my * US, s = state(); yaw = s[u + 3]; pitch = 0; };
+function enter() {
+  playing = true; paused = false; recoil = 0; seenShot = -1000; keys.clear(); firing = false; aiming = false;
+  for (const n of nades) n.seen = 0;
+  for (const o of soldiers) o.fired = -1000;
+  face(); audio(); screen();
+}
+function newMatch() { w.init(sp, N, seed, ticksFor(), rules.mode, Math.max(rules.size, ...taken().map(s => s % 6 + 1))); }
+function start(watch = false) { demo = watch; my = 0; roster.clear(); newMatch(); enter(); if (!watch) lock(); }
+const lock = () => cv.requestPointerLock()?.catch?.(() => {});
+function screen() {
+  document.activeElement?.blur();
+  $('menu').style.display = playing && !paused ? 'none' : '';
+  $('paused').hidden = !playing;
+  $('home').hidden = playing || !!code;
+  $('lobby').hidden = playing || !code;
+  $('rules').hidden = playing || (!!code && !hosting);
+  $('mode').textContent = `Mode: ${MODES[rules.mode]}`;
+  $('size').textContent = rules.mode < 2 ? `Teams: ${rules.size} v ${rules.size}` : `Soldiers: ${rules.size * 2}`;
+  $('time').textContent = rules.mode === 2 ? 'Last one standing' : `Time: ${rules.time ? `${rules.time} min` : 'endless'}`;
+  $('go').hidden = !hosting;
+  $('quality').textContent = `Graphics: ${chosen}`;
+  $('team').hidden = rules.mode >= 2;
+  $('load').textContent = message || (playing ? 'Paused' : code ? (hosting ? 'Share the code or the link, then start' : 'Waiting for the host') : 'Pick a mode');
+}
+const cycle = (list, value) => list[(list.indexOf(value) + 1) % list.length];
+const change = fn => () => { fn(); screen(); tellLobby(); };
+$('mode').onclick = change(() => rules.mode = (rules.mode + 1) % 4);
+$('size').onclick = change(() => rules.size = cycle(SIZES, rules.size));
+$('time').onclick = change(() => rules.time = cycle(TIMES, rules.time));
+$('quality').onclick = () => { const names = ['Auto', ...LEVELS.map(l => l.name)]; chosen = names[(names.indexOf(chosen) + 1) % names.length];
+  localStorage.setItem('wildwood-graphics', chosen); graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]); screen(); };
+$('play').onclick = () => start();
+$('watch').onclick = () => start(true);
+$('hostb').onclick = () => { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; location.search = `?room=${[...crypto.getRandomValues(new Uint8Array(5))].map(n => a[n % 32]).join('')}&host=1`; };
+$('joinb').onclick = () => { const c = clean($('code').value); if (c.length === 5) location.search = `?room=${c}`; else { message = 'A room code has 5 letters or numbers'; screen(); } };
+$('code').onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') $('joinb').click(); };
+$('copy').onclick = () => { const link = `${location.origin}${location.pathname}?room=${code}`; navigator.clipboard?.writeText(link).then(() => message = 'Link copied', () => message = link).finally(screen); };
+addEventListener('pagehide', () => room?.leave());
+$('leave').onclick = () => { room?.leave(); location.search = ''; };
+$('go').onclick = () => { running = true; newMatch(); enter(); tellLobby(); for (const [peer, slot] of roster) net.join(peer, slot); lock(); };
+$('team').onclick = () => hosting ? (move(null), screen()) : sendLobby?.({switch: true});
+$('resume').onclick = () => { paused = false; screen(); if (!demo) lock(); };
+$('quit').onclick = () => { if (code) { room?.leave(); location.search = ''; } else { playing = false; message = ''; screen(); } };
+cv.addEventListener('mousedown', () => { if (playing && !paused && !demo && !document.pointerLockElement) lock(); });
+
+// ---- Online rooms (Trystero finds the other browsers; game data then flows directly between them).
+const ORDER = [0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11];
+const taken = () => [hosting ? my : 0, ...roster.values()];
+function free(side) { const size = running ? state()[19] : 6; return ORDER.find(s => s % 6 < size && !taken().includes(s) && (side === undefined || Math.floor(s / 6) === side)); }
+function move(peer) {
+  const now = peer === null ? my : roster.get(peer), to = free(1 - Math.floor(now / 6));
+  if (to === undefined || running) return;
+  if (peer === null) my = net.my = to; else roster.set(peer, to);
+  tellLobby();
+}
+function rosterText(slots, mine) {
+  const names = side => slots.filter(s => Math.floor(s / 6) === side).map(s => s === mine ? 'You' : `Player ${s + 1}`).join(', ') || 'bots';
+  return rules.mode < 2 ? `Blue: ${names(0)}  \u00b7  Red: ${names(1)}` : `${slots.length} player${slots.length > 1 ? 's' : ''} in the room, bots fill the rest`;
+}
+function tellLobby() {
+  if (!hosting || !sendLobby) return;
+  for (const [peer, slot] of roster) sendLobby({rules, running, slots: taken(), you: slot, players: [...roster]}, peer);
+  $('roster').textContent = rosterText(taken(), my);
+}
+async function online() {
+  message = 'Connecting...'; screen();
+  const {joinRoom} = await import('https://esm.run/trystero@0.27.1');
+  room = joinRoom({appId: 'wildwood-forest-shooter-v1', identity: 'none'}, code);
+  const data = room.makeAction('game'), talk = room.makeAction('lobby');
+  sendLobby = (m, peer) => talk.send(m, peer ? {target: peer} : undefined);
+  // A peer can vanish between two ticks; its leave event tidies up.
+  sendState = (m, peer) => data.send(m, {target: peer}).catch(() => {});
+  const floats = bytes => new Float32Array(bytes.slice().buffer);
+  room.onError(e => { message = e.code === 'peer-connect-failed' ? 'Could not connect to a player directly (their network or yours blocks it)' : `Connection problem: ${e.code}`; screen(); });
+  // players: everyone but the host, as the host last listed them. The lowest seat takes over if it leaves.
+  players = [];
+  const heir = () => players.slice().sort((a, b) => a[1] - b[1])[0];
+  const lead = tick => {
+    net = hostNet(sim, (peer, m) => sendState(m, peer), tick);
+    data.onMessage((bytes, {peerId}) => net.receive(peerId, floats(bytes)));
+    talk.onMessage((m, {peerId}) => { if (m?.switch && roster.has(peerId)) { move(peerId); screen(); } });
+    room.onPeerJoin(({peerId}) => {
+      const slot = free();
+      if (slot === undefined) return sendLobby({full: true}, peerId);
+      roster.set(peerId, slot); message = '';
+      tellLobby();
+      if (running) net.join(peerId, slot);
+      screen();
+    });
+    room.onPeerLeave(({peerId}) => { roster.delete(peerId); net.leave(peerId); tellLobby(); screen(); });
+  };
+  // The host left: one guest carries the match on from the last tick it confirmed.
+  const takeOver = () => {
+    const tick = net.tick, ready = running && net.ready;
+    if (ready) sim.state().set(net.confirmed);
+    hosting = true; roster = new Map(players.filter(p => p[1] !== my)); running = ready;
+    lead(tick); net.my = my;
+    message = ready ? '' : 'The host left. You are the host now.';
+    tellLobby();
+    if (ready) for (const [peer, slot] of roster) net.join(peer, slot);
+    screen();
+  };
+  if (hosting) { lead(0); message = ''; }
+  else {
+    net = guestNet(sim, m => hostId && sendState(m, hostId));
+    data.onMessage((bytes, {peerId}) => {
+      if (peerId !== hostId) return;
+      heard = performance.now();
+      const m = floats(bytes); net.receive(m);
+      if (m[0] === 3) { my = net.my; running = true; if (!playing) enter(); }
+    });
+    talk.onMessage((m, {peerId}) => {
+      if (m?.full) { message = 'That room is full'; return screen(); }
+      if (!m?.rules || (hostId && peerId !== hostId && peerId !== heir()?.[0])) return;
+      if (hostId && peerId !== hostId) net.newHost();
+      hostId = peerId; players = m.players ?? []; Object.assign(rules, m.rules); message = '';
+      if (!running) my = m.you;
+      if (!playing) { $('roster').textContent = rosterText(m.slots, m.you); screen(); }
+    });
+    hostGone = () => {
+      const next = heir();
+      heard = performance.now();
+      if (next?.[1] === my) { hostGone = null; return takeOver(); }
+      players = players.filter(p => p !== next);
+      net.newHost(); hostId = next?.[0] ?? null;
+      if (!hostId) { running = playing = false; message = 'The host left the game'; screen(); }
+    };
+    room.onPeerLeave(({peerId}) => {
+      if (peerId === hostId) hostGone?.();
+      else players = players.filter(p => p[0] !== peerId);
+    });
+    message = 'Looking for the room...';
+    setTimeout(() => { if (!hostId) { message = 'No host found with that code yet. Still looking...'; screen(); } }, 15000);
+  }
+  $('roomcode').textContent = code;
+  if (hosting) $('roster').textContent = rosterText([0], 0);
+  screen();
+}
+$('roomcode').textContent = code;
+screen();
+if (code) online().catch(e => { console.error(e); message = 'Online play could not load. Check your internet connection.'; screen(); });
+
+// Gamepad menus: d-pad moves, A presses, the menu button pauses.
+let padWas = [];
+function padMenu() {
+  const pad = [...navigator.getGamepads()].find(Boolean); if (!pad) return;
+  const hit = i => pad.buttons[i]?.pressed && !padWas[i];
+  if (hit(9) && playing) { paused = !paused; screen(); }
+  else if (!playing || paused) {
+    const items = [...document.querySelectorAll('#menu button')].filter(b => b.offsetParent && !b.disabled), at = items.indexOf(document.activeElement);
+    const step = hit(15) || hit(13) ? 1 : hit(14) || hit(12) ? -1 : 0;
+    if (items.length && step) items[at < 0 ? 0 : (at + step + items.length) % items.length].focus();
+    if (hit(0)) (at < 0 ? items[0] : items[at])?.click();
+  }
+  padWas = pad.buttons.map(b => b.pressed);
+}
+const pause = () => { if (!playing || paused) return; paused = true; firing = false; aiming = false; screen(); };
+document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && !demo) pause(); });
+addEventListener('mousemove', e => { if (!document.pointerLockElement) return; const k = aiming ? 0.0009 : 0.0022; yaw -= e.movementX * k; pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY * k)); });
+addEventListener('mousedown', e => { if (!playing || paused) return; if (e.button === 0) { firing = true; clicked = true; } if (e.button === 2) aiming = true; });
+addEventListener('mouseup', e => { if (e.button === 0) firing = false; if (e.button === 2) aiming = false; });
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'Escape') pause(); if (playing && !paused && ['Space', 'KeyC'].includes(e.code)) e.preventDefault(); });
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => { keys.clear(); firing = false; aiming = false; });
+
+let zoomed = false;
+function tick() {
+  const online = !!net && running;
+  // A closed tab does not always say goodbye: a silent host counts as gone.
+  if (online && !hosting && hostId && performance.now() - heard > 5000) hostGone?.();
+  // Online the match never stops; offline the menu pauses it.
+  if (!online && (!playing || (paused && !demo))) return;
+  const own = new Float32Array(12);
+  if (playing && !paused) {
+    const pad = [...navigator.getGamepads()].find(Boolean);
+    const axis = i => pad && Math.abs(pad.axes[i]) > 0.15 ? pad.axes[i] : 0, down = i => +!!pad?.buttons[i]?.pressed;
+    const k = c => keys.has(c) ? 1 : 0;
+    zoomed = aiming || !!down(6);
+    const turn = zoomed ? 0.4 : 1;
+    yaw -= (axis(2) * 0.045 + (k('ArrowRight') - k('ArrowLeft')) * 0.035) * turn;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch - (axis(3) * 0.03 - (k('ArrowUp') - k('ArrowDown')) * 0.02) * turn));
+    own.set([k('KeyD') - k('KeyA') + axis(0), k('KeyW') - k('KeyS') - axis(1), yaw, pitch + recoil,
+      +(firing || clicked || k('Enter') || down(7)), +(k('KeyR') || down(2)), +(k('ShiftLeft') || down(10)), +(k('Space') || down(0)), +(k('KeyC') || down(1)), +(k('KeyQ') || down(3)), +(k('KeyG') || down(5)), +zoomed]);
+    clicked = false;
+  } else own.set([0, 0, yaw, pitch]);
+  if (online) net.step(own);
+  else { const inputs = new Float32Array(144); inputs.set(own); sim.step(inputs, demo ? 0 : 1); }
+  recoil *= 0.86;
+}
+
+const v = new THREE.Vector3(), from = new THREE.Vector3(), v3c = new THREE.Color(), v3b = new THREE.Vector3(), mapg = $('map').getContext('2d');
+let prevDraw = performance.now(), bob = 0, eyeY = 1.62, flockAt = -1e9, fps = 60;
+function draw() {
+  const s = state(), now = performance.now(), dt = Math.min(0.05, (now - prevDraw) / 1000); prevDraw = now;
+  const t = s[0], me = U0 + my * US, myAlive = s[me + 5] > 0, storm = playing ? s[11] : 0, mode = s[15], solo = mode >= 2, size = s[19];
+  const inMatch = i => i % 6 < size, friend = i => i !== my && !solo && s[U0 + i * US + 6] === s[me + 6];
+  wind.value = now / 1000; gust.value = 1 + storm * 2.5;
+  water.offset.x = now / 26000; water.offset.y = now / 9000;
+  scene.fog.density = 0.014 + storm * 0.032; scene.fog.color.set('#b4c3b0').lerp(v3c.set('#6f7b82'), storm);
+  scene.backgroundIntensity = 1 - storm * 0.65; sun.intensity = 3.2 - storm * 2.5; R.toneMappingExposure = 1.08 - storm * 0.2;
+
+  soldiers.forEach((o, i) => {
+    const u = U0 + i * US, alive = s[u + 5] > 0, stance = s[u + 18];
+    o.root.visible = inMatch(i) && (!playing || demo || i !== my);
+    o.tag.visible = playing && friend(i);
+    const tone = !playing || demo ? (i < 6 ? 'blue' : 'red') : friend(i) ? 'blue' : 'red';
+    if (o.tone !== tone) { o.tone = tone; for (const u of o.skins) u.value.forEach((c, k) => c.set(TONES[tone][k])); }
+    o.root.position.set(s[u], s[u + 1], s[u + 2]); o.root.rotation.set(0, s[u + 3], 0);
+    o.root.scale.y = stance && alive ? 0.72 : 1;
+    if (o.root.visible) animate(o, u, s, t, dt);
+    const shot = s[u + 13], age = t - shot, tr = tracers[i], mine = i === my && !demo;
+    tr.visible = inMatch(i) && age >= 0 && age < 4;
+    if (tr.visible) {
+      if (mine) spark.getWorldPosition(from); else from.set(s[u] - Math.sin(s[u + 3]) * 0.8, s[u + 1] + 1.35, s[u + 2] - Math.cos(s[u + 3]) * 0.8);
+      tr.geometry.setFromPoints([from, v.set(s[u + 14], s[u + 15], s[u + 16])]); tr.material.opacity = 1 - age / 4;
+    }
+    // A few ticks of slack: several ticks can pass per frame, and online corrections can move a shot by one.
+    if (playing && inMatch(i) && age >= 0 && age < 8 && Math.abs(shot - o.fired) > 5) { o.fired = shot; const d = Math.hypot(s[u] - cam.position.x, s[u + 2] - cam.position.z); burst(mine ? 0.45 : 0.4 / (1 + d / 7), mine ? 2200 : 2600 / (1 + d / 20), 0.28); }
+  });
+
+  let quake = 0;
+  const lights = [];
+  nades.forEach((n, i) => {
+    const g = G0 + i * 10, live = s[g + 6] > 0, at = s[g + 8], age = (t - at) / 60;
+    n.m.visible = live; n.m.position.set(s[g], s[g + 1], s[g + 2]);
+    n.boom.visible = at > 0 && age >= 0 && age < 1.2 && playing;
+    if (!n.boom.visible) return;
+    n.boom.position.set(s[g], s[g + 1], s[g + 2]);
+    n.fire.scale.setScalar(0.4 + Math.sqrt(age) * 3.2); n.fire.material.opacity = Math.max(0, 1 - age * 3); lights.push([n.boom.position, Math.max(0, 90 * (1 - age * 2.5))]);
+    n.bits.scale.set(age * 7, Math.max(0.1, age * 9 - age * age * 9), age * 7); n.bits.material.opacity = 1 - age / 1.2;
+    const d = n.boom.position.distanceTo(cam.position); quake = Math.max(quake, Math.max(0, 1 - age * 2) * Math.max(0, 1 - d / 20));
+    if (Math.abs(n.seen - at) > 5) { n.seen = at; burst(1 / (1 + d / 12), 500, 0.9); }
+  });
+  blasts.forEach((l, i) => { l.intensity = lights[i]?.[1] ?? 0; if (lights[i]) l.position.copy(lights[i][0]); });
+
+  // The royale circle shrinks around the same point the moving zone uses.
+  const ring = mode === 2 ? s[20] / 5 : 1;
+  zone.visible = playing && (mode === 1 || mode === 2); zone.position.set(s[12], ground(s[12], s[13]) + 5, s[13]); zone.scale.set(ring, mode === 2 ? 2.5 : 1, ring);
+  zone.material.color.set(mode === 2 ? '#b36bff' : s[14] === 1 ? '#3d9bff' : s[14] === 2 ? '#ff4b39' : '#ffffff');
+
+  if (playing && s[16] > 0 && t - s[16] < 2) flockAt = now;
+  const fly = (now - flockAt) / 1000;
+  birds.visible = fly < 6;
+  if (birds.visible) for (let i = 0; i < 36; i++) {
+    const a = i * 2.4, spread = fly * (2.5 + (i % 5) * 0.7);
+    dummy.position.set(s[17] + Math.cos(a) * (1 + spread), ground(s[17], s[18]) + 4 + fly * (2.6 + (i % 7) * 0.35), s[18] + Math.sin(a) * (1 + spread));
+    dummy.rotation.set(0, -a + Math.PI / 2, 0); dummy.scale.set(1, 1 + Math.sin(now / 45 + i) * 7, 1); dummy.updateMatrix(); birds.setMatrixAt(i, dummy.matrix);
+  }
+  birds.instanceMatrix.needsUpdate = true;
+
+  const mine = !demo && playing;
+  // Out of a royale: watch whoever is still standing.
+  let watched = -1;
+  if (mine && mode === 2 && !myAlive) for (let i = 0; i < UNITS; i++) if (s[U0 + i * US + 5] > 0) { watched = U0 + i * US; break; }
+  if (!mine) {
+    const a = now / 24000; cam.position.set(Math.sin(a) * 30, 15, Math.cos(a) * 30); cam.lookAt(0, 0, 0); cam.fov = 60;
+  } else if (watched >= 0) {
+    const a = s[watched + 3];
+    cam.position.set(s[watched] + Math.sin(a) * 3.5, s[watched + 1] + 2.6, s[watched + 2] + Math.cos(a) * 3.5); cam.rotation.set(-0.2, a, 0); cam.fov = 74;
+  } else {
+    if (s[me + 13] > seenShot + 5 || s[me + 13] < seenShot - 600) { if (s[me + 13] > 0) recoil += s[me + 7] ? 0.022 : 0.06; seenShot = s[me + 13]; }
+    if (s[me + 19] > 0.3 && s[me + 17] === 0 && s[me + 18] !== 2) bob += dt * s[me + 19] * 2.1;
+    const stance = s[me + 18];
+    eyeY += ((myAlive ? (stance === 0 ? 1.62 : 1.05) : 0.4) - eyeY) * 0.25;
+    cam.position.set(s[me], s[me + 1] + eyeY + Math.sin(bob) * 0.035, s[me + 2]);
+    cam.rotation.set(pitch + recoil + (Math.random() - 0.5) * quake * 0.08, yaw + (Math.random() - 0.5) * quake * 0.08, !myAlive ? 0.5 : stance === 2 ? 0.07 : 0);
+    const fov = zoomed ? (s[me + 7] ? 55 : 28) : stance === 2 || s[me + 19] > 6 ? 82 : 74;
+    cam.fov += (fov - cam.fov) * 0.25;
+  }
+  cam.updateProjectionMatrix();
+  sun.target.position.set(cam.position.x, 0, cam.position.z); sun.position.set(cam.position.x + 45, 30, cam.position.z - 30);
+  cam.updateMatrixWorld();
+  v.set(45, 30, -30).normalize().multiplyScalar(300).add(cam.position).project(cam);
+  const facing = cam.getWorldDirection(from).dot(v3b.set(45, 30, -30).normalize());
+  shafts.uniforms.sunAt.value.set(v.x * 0.5 + 0.5, v.y * 0.5 + 0.5); shafts.uniforms.power.value = Math.max(0, facing) * (1 - storm);
+  for (const n of nearby) { const c = n.m.boundingSphere; n.m.visible = c.center.distanceTo(cam.position) - c.radius < n.near * level.reach; }
+
+  const weapon = s[me + 7], age = t - s[me + 13], reload = s[me + 11] > 0 ? Math.sin(s[me + 11] / (weapon ? 70 : 140) * Math.PI) : 0;
+  guns.forEach((g, i) => {
+    g.visible = mine && myAlive && weapon === i && !(zoomed && i === 0);
+    const kick = age < 10 ? 1 - age / 10 : 0, x = zoomed ? 0 : i ? 0.17 : 0.2, y = i ? (zoomed ? -0.09 : -0.14) : -0.19;
+    g.position.set(x + Math.cos(bob / 2) * 0.008, y - reload * 0.22 + Math.sin(bob) * 0.006, (i ? -0.42 : -0.62) + kick * 0.08);
+    g.rotation.set(kick * (i ? 0.35 : 0.12) - reload * 0.7, 0.02, 0);
+  });
+  spark.position.set(zoomed ? 0 : 0.16, zoomed ? -0.08 : -0.11, weapon ? -0.6 : -1.15);
+  const lit = mine && age >= 0 && age < 4; flash.intensity = lit ? 16 : 0; spark.visible = lit && !(zoomed && !weapon);
+
+  rain.visible = storm > 0.05; rain.geometry.setDrawRange(0, Math.floor(DROPS * storm) * 2);
+  if (rain.visible) { drops.forEach((d, i) => { d[1] -= dt * 19; if (d[1] < 0) d[1] += 18;
+    const x = cam.position.x + d[0], y = cam.position.y - 6 + d[1], z = cam.position.z + d[2]; rainPos.set([x, y, z, x + 0.03, y + 0.55, z], i * 6); });
+    rain.geometry.attributes.position.needsUpdate = true; }
+  if (rainGain) rainGain.gain.value = storm * 0.12;
+
+  fps += (1 / Math.max(dt, 0.001) - fps) * 0.02;
+  // shortcut: only steps down; a reload or the menu button brings the quality back.
+  slow = chosen === 'Auto' && playing && !document.hidden && fps < 45 ? slow + dt : 0;
+  if (slow > 4 && level !== LEVELS[2]) { slow = 0; fps = 60; graphics(LEVELS[LEVELS.indexOf(level) + 1]); }
+  const show = mine ? '' : 'none';
+  for (const id of ['cross', 'hp', 'ammo', 'map']) $(id).style.display = show;
+  $('cross').style.opacity = zoomed && !weapon ? 1 : zoomed ? 0.4 : 1;
+  $('hp').textContent = `+ ${Math.ceil(s[me + 5])}`;
+  $('ammo').textContent = `${s[me + 11] > 0 ? 'RELOADING' : weapon ? `PISTOL ${s[me + 9]} / 12` : `RIFLE ${s[me + 8]} / 5`}  ·  G ${s[me + 24]}`;
+  const struck = Math.abs(s[me + 30]);
+  $('hit').style.opacity = mine && struck > 0 && t - struck < 14 && t >= struck ? 1 : 0; $('hit').style.color = s[me + 30] < 0 ? '#ff4433' : '#fff';
+  $('hurt').style.opacity = mine && s[me + 31] > 0 && t >= s[me + 31] ? Math.max(0, 1 - (t - s[me + 31]) / 40) : 0;
+  const left = Math.max(0, Math.ceil((s[2] - t) / 60)), clock = s[2] ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : 'ENDLESS';
+  let best = 0; for (let i = 1; i < UNITS; i++) if (inMatch(i) && s[U0 + i * US + 20] > s[U0 + best * US + 20]) best = i;
+  const who = i => i === my && !demo ? 'YOU' : `PLAYER ${i + 1}`, kills = i => s[U0 + i * US + 20];
+  const score = mode === 2 ? `${s[21]} LEFT   \u00b7   KILLS ${kills(my)}` : mode === 3 ? `KILLS ${kills(my)}   ${clock}   LEADER ${who(best)} ${kills(best)}` : `BLUE ${s[3]}   ${clock}   RED ${s[4]}`;
+  $('top').textContent = playing ? `${score}   \u00b7   ${Math.round(fps)} fps${storm > 0.3 ? '   \u00b7   STORM' : ''}` : '';
+  let banner = '';
+  if (playing && s[6] > 0) banner = mode === 2 ? (s[22] < 0 ? 'DRAW' : `${who(s[22])} WIN${s[22] === my && !demo ? '' : 'S'}`)
+    : mode === 3 ? `${who(best)} WIN${best === my && !demo ? '' : 'S'}` : s[3] > s[4] ? 'BLUE WINS' : s[4] > s[3] ? 'RED WINS' : 'DRAW';
+  else if (mine && !myAlive) banner = mode === 2 ? 'YOU ARE OUT' : 'YOU DIED';
+  else if (mine && !paused && !document.pointerLockElement && !navigator.getGamepads().some(Boolean)) banner = 'CLICK TO AIM';
+  if ($('banner').textContent !== banner) $('banner').textContent = banner;
+
+  if (mine) {
+    mapg.clearRect(0, 0, 150, 150); mapg.save(); mapg.translate(75, 75); mapg.rotate(yaw);
+    const dot = (x, z, color, r) => { mapg.fillStyle = color; mapg.beginPath(); mapg.arc((x - s[me]) * 1.5, (z - s[me + 2]) * 1.5, r, 0, 7); mapg.fill(); };
+    if (mode === 1) dot(s[12], s[13], '#fff6', 8);
+    if (mode === 2) { mapg.strokeStyle = '#c99bff'; mapg.lineWidth = 2; mapg.beginPath(); mapg.arc((s[12] - s[me]) * 1.5, (s[13] - s[me + 2]) * 1.5, s[20] * 1.5, 0, 7); mapg.stroke(); }
+    // Enemies show only for a moment after they fire.
+    for (let i = 0; i < UNITS; i++) {
+      const u = U0 + i * US; if (i === my || !inMatch(i) || s[u + 5] <= 0) continue;
+      if (friend(i)) dot(s[u], s[u + 2], '#4aa8ff', 4); else if (t - s[u + 13] < 90 && t >= s[u + 13]) dot(s[u], s[u + 2], '#ff5340', 4);
+    }
+    mapg.restore(); mapg.fillStyle = '#ffd23f'; mapg.beginPath(); mapg.moveTo(75, 68); mapg.lineTo(80, 81); mapg.lineTo(70, 81); mapg.fill();
+  }
+  composer.render();
+}
+
+// Ticks come from a worker: browsers slow a hidden tab's own timers, which would freeze an online match for everyone.
+let last = performance.now(), acc = 0;
+const clockWorker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 8)'], {type: 'text/javascript'})));
+clockWorker.onmessage = () => {
+  padMenu();
+  const now = performance.now(); if (window.frozen) { last = now; return; }
+  acc = Math.min(acc + now - last, 250); last = now;
+  while (acc >= 1000 / 60) { tick(); acc -= 1000 / 60; }
+};
+requestAnimationFrame(function frame() {
+  requestAnimationFrame(frame);
+  if (!window.frozen) draw();
+});
+window.game = {R, cam, composer, state, tick, draw, start, ground, rules, look: (y, p) => { yaw = y; pitch = p; }, info: () => ({my, playing, paused, message, roster: [...roster.values()], tick: net?.tick, hosting})};
+</script></body></html>

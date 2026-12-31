@@ -1,0 +1,1 @@
+Package { name: "shooter", ffi: Ffi { symbols: ["init", "step"] } }

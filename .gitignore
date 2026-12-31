@@ -1,0 +1,6 @@
+# built by blood; rebuild with the command in the README
+shooter.wasm
+# early mockups and working screenshots
+*.jpg
+!assets/*.jpg
+*-mockup.html

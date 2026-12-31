@@ -1,0 +1,718 @@
+namespace shooter
+
+// State is one flat [f32] owned by the host: header, 12 soldiers, grenades, forest props, heightmap.
+const U0: u64 = 32
+const US: u64 = 32
+const UNITS: u64 = 12
+const G0: u64 = 416
+const GS: u64 = 10
+const NADES: u64 = 16
+const P0: u64 = 576
+const PROPS: u64 = 700
+const T0: u64 = 4076
+const SIDE: u64 = 97
+const HALF: f32 = 46.0
+const WATER: f32 = -1.1
+const PI: f32 = 3.14159265
+// header: 0 tick, 1 rng, 2 match ticks (0 = endless), 3 blue, 4 red, 5 prop count, 6 over timer,
+//   10 noise seed, 11 storm 0..1, 12 zone x, 13 zone z, 14 zone holder (0 none, 1 blue, 2 red),
+//   15 mode (0 team deathmatch, 1 moving zone, 2 battle royale, 3 free for all),
+//   16 last bird flush tick, 17 flush x, 18 flush z, 19 soldiers per side, 20 safe circle radius,
+//   21 soldiers alive, 22 winning soldier, 23 match seed
+// soldier: 0 x, 1 feet y, 2 z, 3 yaw, 4 pitch, 5 health, 6 team, 7 weapon (0 rifle, 1 pistol), 8 rifle ammo,
+//   9 pistol ammo, 10 cooldown, 11 reload, 12 respawn, 13 shot tick, 14-16 tracer end, 17 rise speed,
+//   18 stance (0 stand, 1 crouch, 2 slide), 19 speed, 20 kills, 21 deaths, 22 aim timer, 23 strafe,
+//   24 grenades, 25-26 last known enemy x z, 27 alert timer, 28 slide timer, 29 keys held last tick,
+//   30 last tick you hit someone (negative: it killed), 31 last tick you were hit
+// grenade: x, y, z, vx, vy, vz, fuse, owner, burst tick
+// prop: x, z, block radius, height, kind (0 pine, 1 oak, 2 aspen, 3 boulder, 4 bush, 5 fern, 6 stump)
+
+fn rand(mut s: [f32]) -> f32 {
+    let v: f32 = s[1] * 75.0 + 74.0
+    let r: f32 = v - std.f32.floor(v / 65537.0) * 65537.0
+    s[1] = r
+    r / 65537.0
+}
+
+fn len(x: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + z * z) + 0.00001
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn hash(x: f32, z: f32, seed: f32) -> f32 {
+    let v: f32 = std.f32.sin(x * 127.1 + z * 311.7 + seed * 74.7) * 43758.5453
+    v - std.f32.floor(v)
+}
+
+fn noise(x: f32, z: f32, seed: f32) -> f32 {
+    let ix: f32 = std.f32.floor(x)
+    let iz: f32 = std.f32.floor(z)
+    let fx: f32 = x - ix
+    let fz: f32 = z - iz
+    let u: f32 = fx * fx * (3.0 - 2.0 * fx)
+    let v: f32 = fz * fz * (3.0 - 2.0 * fz)
+    lerp(lerp(hash(ix, iz, seed), hash(ix + 1.0, iz, seed), u), lerp(hash(ix, iz + 1.0, seed), hash(ix + 1.0, iz + 1.0, seed), u), v)
+}
+
+fn stream_z(x: f32) -> f32 {
+    std.f32.sin(x * 0.075) * 9.0 + std.f32.sin(x * 0.19) * 2.5
+}
+
+fn ground(s: [f32], x: f32, z: f32) -> f32 {
+    let gx: f32 = std.num.clamp(x + 48.0, 0.0, 95.999)
+    let gz: f32 = std.num.clamp(z + 48.0, 0.0, 95.999)
+    let ix: f32 = std.f32.floor(gx)
+    let iz: f32 = std.f32.floor(gz)
+    let k: u64 = T0 + iz.to_u64() * SIDE + ix.to_u64()
+    lerp(lerp(s[k], s[k + 1], gx - ix), lerp(s[k + SIDE], s[k + SIDE + 1], gx - ix), gz - iz)
+}
+
+// Hills from two octaves of noise, with a stream valley carved across the middle.
+fn build_terrain(mut s: [f32]) {
+    let seed: f32 = s[10]
+    for iz in 0..SIDE {
+        for ix in 0..SIDE {
+            let x: f32 = ix.to_f32() - 48.0
+            let z: f32 = iz.to_f32() - 48.0
+            let h: f32 = noise(x / 22.0, z / 22.0, seed) * 7.0 + noise(x / 8.0, z / 8.0, seed + 3.0) * 1.6 - 3.0
+            let bank: f32 = std.num.clamp((std.f32.abs(z - stream_z(x)) - 2.0) / 7.0, 0.0, 1.0)
+            s[T0 + iz * SIDE + ix] = lerp(-2.0, std.num.max(h, -0.6), bank)
+        }
+    }
+}
+
+fn add_prop(mut s: [f32], x: f32, z: f32, radius: f32, height: f32, kind: f32) {
+    let n: u64 = s[5].to_u64()
+    if n >= PROPS || std.f32.abs(z - stream_z(x)) < 2.8 {
+        return
+    }
+    let p: u64 = P0 + n * 5
+    s[p] = x
+    s[p + 1] = z
+    s[p + 2] = radius
+    s[p + 3] = height
+    s[p + 4] = kind
+    s[5] += 1.0
+}
+
+fn plant_forest(mut s: [f32]) {
+    s[5] = 0.0
+    for cz in 0..18 {
+        for cx in 0..18 {
+            let x: f32 = cx.to_f32() * 5.3 - 47.0 + rand(mut s) * 4.0
+            let z: f32 = cz.to_f32() * 5.3 - 47.0 + rand(mut s) * 4.0
+            // Low-frequency noise leaves clearings; spawn strips stay thin.
+            let dense: f32 = noise(x / 16.0, z / 16.0, s[10] + 9.0)
+            let r: f32 = rand(mut s)
+            let spawn: bool = std.f32.abs(std.f32.abs(z) - 39.0) < 3.0
+            if dense < 0.27 || spawn {
+                if r < 0.3 {
+                    add_prop(mut s, x, z, 1.1, 1.3, 4.0)
+                }
+                continue
+            }
+            if r < 0.34 {
+                add_prop(mut s, x, z, 0.38, 11.0, 0.0)
+            } else if r < 0.5 {
+                add_prop(mut s, x, z, 0.5, 9.0, 1.0)
+            } else if r < 0.62 {
+                add_prop(mut s, x, z, 0.28, 9.0, 2.0)
+            } else if r < 0.72 {
+                let size: f32 = 1.0 + rand(mut s) * 0.9
+                add_prop(mut s, x, z, size, size * 1.15, 3.0)
+            } else if r < 0.88 {
+                add_prop(mut s, x, z, 1.1, 1.3, 4.0)
+            } else if r < 0.92 {
+                add_prop(mut s, x, z, 0.55, 0.8, 6.0)
+            }
+        }
+    }
+    for _ in 0..260 {
+        add_prop(mut s, rand(mut s) * 92.0 - 46.0, rand(mut s) * 92.0 - 46.0, 0.0, 0.5, 5.0)
+    }
+}
+
+fn move_zone(mut s: [f32]) {
+    s[12] = rand(mut s) * 48.0 - 24.0
+    s[13] = rand(mut s) * 40.0 - 20.0
+    s[14] = 0.0
+}
+
+fn solo(s: [f32]) -> bool {
+    s[15] >= 2.0
+}
+
+fn playing(s: [f32], i: u64) -> bool {
+    (i % 6).to_f32() < s[19]
+}
+
+fn spawn(mut s: [f32], i: u64) {
+    let u: u64 = U0 + i * US
+    if solo(s) {
+        let a: f32 = (i % 6).to_f32() / s[19] * PI * 2.0 + (i / 6).to_f32() * PI / s[19] + rand(mut s) * 0.3
+        s[u] = std.f32.cos(a) * 36.0
+        s[u + 2] = std.f32.sin(a) * 36.0
+        s[u + 3] = std.f32.atan2(s[u], s[u + 2])
+    } else {
+        let side: f32 = if s[u + 6] == 0.0 { 1.0 } else { -1.0 }
+        s[u] = rand(mut s) * 40.0 - 20.0
+        s[u + 2] = side * (37.0 + rand(mut s) * 4.0)
+        s[u + 3] = if s[u + 6] == 0.0 { 0.0 } else { PI }
+    }
+    s[u + 1] = ground(s, s[u], s[u + 2])
+    for k in 4..6 {
+        s[u + k] = 0.0
+    }
+    s[u + 5] = 100.0
+    s[u + 7] = 0.0
+    s[u + 8] = 5.0
+    s[u + 9] = 12.0
+    for k in 10..13 {
+        s[u + k] = 0.0
+    }
+    for k in 17..20 {
+        s[u + k] = 0.0
+    }
+    for k in 22..30 {
+        s[u + k] = 0.0
+    }
+    s[u + 24] = 2.0
+}
+
+/// New match: the seed alone decides terrain and forest, so peers only need to share it.
+@export("init")
+pub fn init(mut s: [f32], seed: u32, ticks: u32, mode: u32, size: u32) {
+    for i in 0..P0 {
+        s[i] = 0.0
+    }
+    s[23] = (seed % 60000).to_f32()
+    s[1] = s[23] + 1.0
+    s[10] = (seed % 1000).to_f32()
+    s[2] = if mode == 2 { 0.0 } else { ticks.to_f32() }
+    s[15] = mode.to_f32()
+    s[16] = -1000.0
+    s[19] = std.num.clamp(size.to_f32(), 1.0, 6.0)
+    s[20] = 64.0
+    s[22] = -1.0
+    build_terrain(mut s)
+    plant_forest(mut s)
+    move_zone(mut s)
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        s[u + 6] = if solo(s) { i.to_f32() } else { (i / 6).to_f32() }
+        s[u + 13] = -1000.0
+        if playing(s, i) {
+            spawn(mut s, i)
+        }
+    }
+}
+
+// How far a ray travels before ground, a trunk, a rock or a stump stops it.
+fn reach(s: [f32], ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, far: f32) -> f32 {
+    let best: f32 = far
+    loop (t: f32 = 0.7) {
+        if t >= far {
+            break
+        }
+        let x: f32 = ox + dx * t
+        let z: f32 = oz + dz * t
+        if oy + dy * t < ground(s, x, z) {
+            best = t
+            break
+        }
+        continue(t + 0.7)
+    }
+    let flat: f32 = dx * dx + dz * dz + 0.00001
+    for k in 0..s[5].to_u64() {
+        let p: u64 = P0 + k * 5
+        let kind: f32 = s[p + 4]
+        if kind == 4.0 || kind == 5.0 {
+            continue
+        }
+        let ex: f32 = s[p] - ox
+        let ez: f32 = s[p + 1] - oz
+        let near: f32 = (ex * dx + ez * dz) / flat
+        if near <= 0.0 || near - s[p + 2] >= best {
+            continue
+        }
+        let miss: f32 = len(ex - dx * near, ez - dz * near)
+        if miss < s[p + 2] {
+            let t: f32 = near - std.f32.sqrt((s[p + 2] * s[p + 2] - miss * miss) / flat)
+            if t > 0.0 && t < best && oy + dy * t < ground(s, s[p], s[p + 1]) + s[p + 3] {
+                best = t
+            }
+        }
+    }
+    best
+}
+
+fn eye(s: [f32], u: u64) -> f32 {
+    s[u + 1] + (if s[u + 18] == 0.0 { 1.62 } else { 1.05 })
+}
+
+// A crouched soldier inside a bush is invisible beyond a few metres.
+fn hidden(s: [f32], u: u64) -> bool {
+    if s[u + 18] != 1.0 {
+        return false
+    }
+    for k in 0..s[5].to_u64() {
+        let p: u64 = P0 + k * 5
+        if s[p + 4] == 4.0 && len(s[u] - s[p], s[u + 2] - s[p + 1]) < 1.4 {
+            return true
+        }
+    }
+    false
+}
+
+// Gunfire and blasts scare birds into the air (a giveaway for everyone) and alert nearby enemies.
+fn noise_at(mut s: [f32], x: f32, z: f32, team: f32) {
+    if s[0] - s[16] > 240.0 {
+        s[16] = s[0]
+        s[17] = x
+        s[18] = z
+    }
+    for i in 0..UNITS {
+        let v: u64 = U0 + i * US
+        if s[v + 6] != team && len(s[v] - x, s[v + 2] - z) < 40.0 {
+            s[v + 25] = x
+            s[v + 26] = z
+            s[v + 27] = 360.0
+        }
+    }
+}
+
+fn damage(mut s: [f32], from: u64, to: u64, amount: f32) {
+    let u: u64 = U0 + from * US
+    let v: u64 = U0 + to * US
+    if s[v + 5] <= 0.0 {
+        return
+    }
+    s[v + 5] -= amount
+    s[v + 25] = s[u]
+    s[v + 26] = s[u + 2]
+    s[v + 27] = 360.0
+    s[v + 31] = s[0]
+    if from != to {
+        s[u + 30] = if s[v + 5] <= 0.0 { -s[0] } else { s[0] }
+    }
+    if s[v + 5] <= 0.0 {
+        s[v + 5] = 0.0
+        s[v + 12] = 300.0
+        s[v + 21] += 1.0
+        if s[u + 6] != s[v + 6] {
+            s[u + 20] += 1.0
+            if s[15] == 0.0 {
+                let score: u64 = 3 + s[u + 6].to_u64()
+                s[score] += 1.0
+            }
+        }
+    }
+}
+
+fn shoot(mut s: [f32], i: u64, spread: f32, human: bool) {
+    let u: u64 = U0 + i * US
+    let pistol: bool = s[u + 7] == 1.0
+    let ammo: u64 = u + (if pistol { 9 } else { 8 })
+    s[ammo] -= 1.0
+    s[u + 10] = if pistol { 11.0 } else { 55.0 }
+    if !human {
+        s[u + 10] += 16.0
+    }
+    s[u + 13] = s[0]
+    let yaw: f32 = s[u + 3] + (rand(mut s) - 0.5) * spread
+    let pitch: f32 = s[u + 4] + (rand(mut s) - 0.5) * spread
+    let cp: f32 = std.f32.cos(pitch)
+    let dx: f32 = -std.f32.sin(yaw) * cp
+    let dy: f32 = std.f32.sin(pitch)
+    let dz: f32 = -std.f32.cos(yaw) * cp
+    let ox: f32 = s[u]
+    let oy: f32 = eye(s, u)
+    let oz: f32 = s[u + 2]
+    let far: f32 = reach(s, ox, oy, oz, dx, dy, dz, 90.0)
+    let victim: u64 = UNITS
+    let head: bool = false
+    for j in 0..UNITS {
+        let v: u64 = U0 + j * US
+        if s[v + 6] == s[u + 6] || s[v + 5] <= 0.0 {
+            continue
+        }
+        let flat: f32 = dx * dx + dz * dz + 0.00001
+        let t: f32 = ((s[v] - ox) * dx + (s[v + 2] - oz) * dz) / flat
+        if t <= 0.0 || t >= far {
+            continue
+        }
+        let miss: f32 = len(ox + dx * t - s[v], oz + dz * t - s[v + 2])
+        let h: f32 = oy + dy * t - s[v + 1]
+        let top: f32 = if s[v + 18] == 0.0 { 1.85 } else { 1.3 }
+        if miss < 0.42 && h > 0.0 && h < top {
+            far = t
+            victim = j
+            head = h > top - 0.36 && miss < 0.22
+        }
+    }
+    s[u + 14] = ox + dx * far
+    s[u + 15] = oy + dy * far
+    s[u + 16] = oz + dz * far
+    noise_at(mut s, ox, oz, s[u + 6])
+    if victim < UNITS {
+        let body: f32 = if pistol { 22.0 } else { 62.0 }
+        let scale: f32 = if human { 1.0 } else { 0.5 }
+        damage(mut s, i, victim, (if head { body * 2.5 } else { body }) * scale)
+    }
+}
+
+fn throw_nade(mut s: [f32], i: u64) {
+    let u: u64 = U0 + i * US
+    if s[u + 24] <= 0.0 {
+        return
+    }
+    for n in 0..NADES {
+        let g: u64 = G0 + n * GS
+        if s[g + 6] > 0.0 || s[0] - s[g + 8] < 40.0 && s[g + 8] > 0.0 {
+            continue
+        }
+        let cp: f32 = std.f32.cos(s[u + 4])
+        s[g] = s[u]
+        s[g + 1] = eye(s, u)
+        s[g + 2] = s[u + 2]
+        s[g + 3] = -std.f32.sin(s[u + 3]) * cp * 0.27
+        s[g + 4] = std.f32.sin(s[u + 4]) * 0.27 + 0.08
+        s[g + 5] = -std.f32.cos(s[u + 3]) * cp * 0.27
+        s[g + 6] = 150.0
+        s[g + 7] = i.to_f32()
+        s[g + 8] = 0.0
+        s[u + 24] -= 1.0
+        return
+    }
+}
+
+fn step_nades(mut s: [f32]) {
+    for n in 0..NADES {
+        let g: u64 = G0 + n * GS
+        if s[g + 6] <= 0.0 {
+            continue
+        }
+        s[g + 6] -= 1.0
+        s[g + 4] -= 0.0055
+        let x: f32 = s[g] + s[g + 3]
+        let z: f32 = s[g + 2] + s[g + 5]
+        for k in 0..s[5].to_u64() {
+            let p: u64 = P0 + k * 5
+            if s[p + 2] > 0.0 && s[p + 4] != 4.0 && len(x - s[p], z - s[p + 1]) < s[p + 2] {
+                s[g + 3] *= -0.4
+                s[g + 5] *= -0.4
+                x = s[g]
+                z = s[g + 2]
+                break
+            }
+        }
+        s[g] = x
+        s[g + 2] = z
+        s[g + 1] += s[g + 4]
+        let floor: f32 = ground(s, x, z) + 0.08
+        if s[g + 1] < floor {
+            s[g + 1] = floor
+            s[g + 4] *= -0.42
+            s[g + 3] *= 0.7
+            s[g + 5] *= 0.7
+        }
+        if s[g + 6] <= 0.0 {
+            s[g + 8] = s[0]
+            let owner: u64 = s[g + 7].to_u64()
+            let team: f32 = s[U0 + owner * US + 6]
+            for j in 0..UNITS {
+                let v: u64 = U0 + j * US
+                let dx: f32 = s[v] - s[g]
+                let dy: f32 = s[v + 1] + 0.8 - s[g + 1]
+                let dz: f32 = s[v + 2] - s[g + 2]
+                let d: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz) + 0.001
+                // No friendly fire, but your own grenade hurts you; cover blocks the blast.
+                if d < 7.0 && (s[v + 6] != team || j == owner) && reach(s, s[g], s[g + 1] + 0.3, s[g + 2], dx / d, (dy - 0.3) / d, dz / d, d) >= d - 0.5 {
+                    damage(mut s, owner, j, 140.0 * (1.0 - d / 7.0))
+                }
+            }
+            noise_at(mut s, s[g], s[g + 2], team)
+        }
+    }
+}
+
+// Move with slopes, water drag and round obstacles.
+fn walk(mut s: [f32], u: u64, mx: f32, mz: f32) {
+    let wet: f32 = if s[u + 1] < WATER + 0.05 { 0.6 } else { 1.0 }
+    let uphill: f32 = ground(s, s[u] + mx * 8.0, s[u + 2] + mz * 8.0) - ground(s, s[u], s[u + 2])
+    let slope: f32 = std.num.clamp(1.0 - uphill * 0.9, 0.55, 1.15)
+    let x: f32 = std.num.clamp(s[u] + mx * wet * slope, -HALF, HALF)
+    let z: f32 = std.num.clamp(s[u + 2] + mz * wet * slope, -HALF, HALF)
+    for k in 0..s[5].to_u64() {
+        let p: u64 = P0 + k * 5
+        let kind: f32 = s[p + 4]
+        if kind == 4.0 || kind == 5.0 {
+            continue
+        }
+        let r: f32 = s[p + 2] + 0.35
+        let dx: f32 = x - s[p]
+        let dz: f32 = z - s[p + 1]
+        if std.f32.abs(dx) < r && std.f32.abs(dz) < r {
+            let d: f32 = len(dx, dz)
+            // A jump clears anything lower than your feet.
+            if d < r && s[u + 1] < ground(s, s[p], s[p + 1]) + s[p + 3] - 0.3 {
+                x = s[p] + dx / d * r
+                z = s[p + 1] + dz / d * r
+            }
+        }
+    }
+    s[u + 19] = len(x - s[u], z - s[u + 2]) * 60.0
+    s[u] = x
+    s[u + 2] = z
+}
+
+fn settle(mut s: [f32], u: u64) {
+    let floor: f32 = ground(s, s[u], s[u + 2])
+    s[u + 17] -= 0.0065
+    let y: f32 = s[u + 1] + s[u + 17]
+    // Stick to downhill slopes unless mid-jump.
+    if y <= floor || s[u + 17] <= 0.0 && y - floor < 0.25 {
+        s[u + 1] = floor
+        s[u + 17] = 0.0
+    } else {
+        s[u + 1] = y
+    }
+}
+
+fn bot(mut s: [f32], i: u64) {
+    let u: u64 = U0 + i * US
+    let sight: f32 = 55.0 - s[11] * 35.0
+    let best: f32 = 100000.0
+    let target: u64 = UNITS
+    for j in 0..UNITS {
+        let v: u64 = U0 + j * US
+        if s[v + 6] == s[u + 6] || s[v + 5] <= 0.0 {
+            continue
+        }
+        let dx: f32 = s[v] - s[u]
+        let dz: f32 = s[v + 2] - s[u + 2]
+        let d: f32 = len(dx, dz)
+        let facing: f32 = (-std.f32.sin(s[u + 3]) * dx - std.f32.cos(s[u + 3]) * dz) / d
+        if d >= best || d > sight || facing < 0.2 && d > 8.0 && s[u + 27] <= 0.0 || d > 6.0 && hidden(s, v) {
+            continue
+        }
+        let oy: f32 = eye(s, u)
+        let dy: f32 = eye(s, v) - 0.25 - oy
+        let line: f32 = std.f32.sqrt(d * d + dy * dy)
+        if reach(s, s[u], oy, s[u + 2], dx / line, dy / line, dz / line, line) >= line - 0.4 {
+            best = d
+            target = j
+        }
+    }
+    let seen: bool = target < UNITS
+    if seen {
+        s[u + 25] = s[U0 + target * US]
+        s[u + 26] = s[U0 + target * US + 2]
+        s[u + 27] = 360.0
+    }
+    // Where to head: the last contact, else the zone, else deep into enemy ground.
+    let outside: bool = s[15] == 2.0 && len(s[u] - s[12], s[u + 2] - s[13]) > s[20] - 3.0
+    let gx: f32 = if outside { s[12] } else if s[u + 27] > 0.0 { s[u + 25] } else if s[15] == 1.0 || solo(s) { s[12] } else { ((i % 6).to_f32() - 2.5) * 7.0 }
+    let gz: f32 = if outside { s[13] } else if s[u + 27] > 0.0 { s[u + 26] } else if s[15] == 1.0 || solo(s) { s[13] } else if s[u + 6] == 0.0 { -34.0 } else { 34.0 }
+    s[u + 27] -= 1.0
+    let dx: f32 = gx - s[u]
+    let dz: f32 = gz - s[u + 2]
+    let d: f32 = len(dx, dz)
+    if d < 2.0 {
+        s[u + 27] = 0.0
+    }
+    let want: f32 = std.f32.atan2(-dx, -dz)
+    let turn: f32 = want - s[u + 3]
+    turn -= std.f32.floor((turn + PI) / (PI * 2.0)) * PI * 2.0
+    s[u + 3] += std.num.clamp(turn, -0.07, 0.07)
+    if rand(mut s) < 0.012 || s[u + 23] == 0.0 {
+        s[u + 23] = if rand(mut s) < 0.5 { -1.0 } else { 1.0 }
+    }
+    let side: f32 = s[u + 23]
+    let fx: f32 = dx / d
+    let fz: f32 = dz / d
+    // Each bot takes its own flank on the way in; in a firefight it circles and ducks.
+    let flank: f32 = if !seen && d > 14.0 { (i % 3).to_f32() - 1.0 } else { 0.0 }
+    let ahead: f32 = if !seen || d > 22.0 { 1.0 } else { 0.0 }
+    let circle: f32 = if seen { side * 0.55 } else { flank * 0.6 }
+    s[u + 18] = if seen && std.f32.sin(s[0] * 0.02 + i.to_f32() * 2.0) > 0.45 { 1.0 } else { 0.0 }
+    let pace: f32 = if s[u + 18] == 1.0 { 0.03 } else { 0.062 }
+    walk(mut s, u, (fx * ahead - fz * circle) * pace, (fz * ahead + fx * circle) * pace)
+    // Blocked by a trunk: sidestep around it.
+    if s[u + 19] < 1.2 && ahead > 0.0 {
+        walk(mut s, u, -fz * side * 0.06, fx * side * 0.06)
+    }
+    if !seen {
+        s[u + 22] = 0.0
+        // Flush a lost target out of cover.
+        if s[u + 27] > 250.0 && d > 8.0 && d < 22.0 && std.f32.abs(turn) < 0.1 && rand(mut s) < 0.006 {
+            s[u + 4] = 0.35
+            throw_nade(mut s, i)
+        }
+        return
+    }
+    let v: u64 = U0 + target * US
+    s[u + 4] = std.f32.atan2(eye(s, v) - 0.4 - eye(s, u), d)
+    s[u + 7] = if d < 14.0 { 1.0 } else { 0.0 }
+    s[u + 22] += 1.0
+    let ammo: f32 = if s[u + 7] == 1.0 { s[u + 9] } else { s[u + 8] }
+    if s[u + 22] > 38.0 && s[u + 10] <= 0.0 && s[u + 11] <= 0.0 && ammo > 0.0 && std.f32.abs(turn) < 0.2 {
+        shoot(mut s, i, 0.05 + d * 0.0009 + s[11] * 0.02, false)
+    }
+}
+
+// 12 inputs per soldier: strafe, forward, yaw, pitch, fire, reload, sprint, jump, crouch, swap, grenade, aim
+fn player(mut s: [f32], input: [f32], i: u64) {
+    let u: u64 = U0 + i * US
+    let k: u64 = i * 12
+    s[u + 3] = input[k + 2]
+    s[u + 4] = std.num.clamp(input[k + 3], -1.4, 1.4)
+    let held: u64 = s[u + 29].to_u64()
+    let now: u64 = (if input[k + 9] > 0.5 { 1 } else { 0 }) + (if input[k + 10] > 0.5 { 2 } else { 0 }) + (if input[k + 8] > 0.5 { 4 } else { 0 }) + (if input[k + 4] > 0.5 { 8 } else { 0 })
+    s[u + 29] = now.to_f32()
+    if now % 2 == 1 && held % 2 == 0 {
+        s[u + 7] = 1.0 - s[u + 7]
+        s[u + 11] = 0.0
+        s[u + 10] = 20.0
+    }
+    if now / 2 % 2 == 1 && held / 2 % 2 == 0 {
+        throw_nade(mut s, i)
+    }
+    let mx: f32 = input[k + 0]
+    let mz: f32 = input[k + 1]
+    let m: f32 = std.num.max(1.0, len(mx, mz))
+    let sprinting: bool = input[k + 6] > 0.5 && mz > 0.5
+    // Crouching at a sprint starts a slide.
+    if now / 4 % 2 == 1 && held / 4 % 2 == 0 && sprinting && s[u + 19] > 5.0 {
+        s[u + 28] = 45.0
+    }
+    s[u + 28] -= 1.0
+    s[u + 18] = if s[u + 28] > 0.0 && input[k + 8] > 0.5 { 2.0 } else if input[k + 8] > 0.5 { 1.0 } else { 0.0 }
+    let speed: f32 = if s[u + 18] == 2.0 { 0.085 + s[u + 28] * 0.0016 } else if s[u + 18] == 1.0 { 0.038 } else if input[k + 11] > 0.5 { 0.045 } else if sprinting { 0.12 } else { 0.078 }
+    let sy: f32 = std.f32.sin(s[u + 3])
+    let cy: f32 = std.f32.cos(s[u + 3])
+    walk(mut s, u, (mx * cy - mz * sy) / m * speed, (-mx * sy - mz * cy) / m * speed)
+    if input[k + 7] > 0.5 && s[u + 17] == 0.0 && s[u + 1] <= ground(s, s[u], s[u + 2]) + 0.01 {
+        s[u + 17] = 0.125
+        s[u + 1] += 0.01
+    }
+    let pistol: bool = s[u + 7] == 1.0
+    let ammo: f32 = if pistol { s[u + 9] } else { s[u + 8] }
+    let full: f32 = if pistol { 12.0 } else { 5.0 }
+    if input[k + 5] > 0.5 && ammo < full && s[u + 11] <= 0.0 {
+        s[u + 11] = if pistol { 70.0 } else { 140.0 }
+    }
+    // The pistol needs a fresh trigger pull for every shot.
+    let pulled: bool = input[k + 4] > 0.5 && (!pistol || held / 8 % 2 == 0)
+    if pulled && s[u + 10] <= 0.0 && s[u + 11] <= 0.0 && ammo > 0.0 {
+        let loose: f32 = if pistol { 0.02 } else { 0.035 }
+        let spread: f32 = if input[k + 11] > 0.5 { 0.002 } else { loose }
+        let motion: f32 = if s[u + 19] > 1.0 { 0.025 } else { 0.0 }
+        shoot(mut s, i, spread + motion, true)
+    }
+}
+
+fn zone_score(mut s: [f32]) {
+    let inside: u64 = 0
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        if s[u + 5] > 0.0 && len(s[u] - s[12], s[u + 2] - s[13]) < 5.0 {
+            inside = if s[u + 6] == 0.0 { if inside == 2 || inside == 3 { 3 } else { 1 } } else { if inside == 1 || inside == 3 { 3 } else { 2 } }
+        }
+    }
+    s[14] = if inside == 1 { 1.0 } else if inside == 2 { 2.0 } else { 0.0 }
+    let t: u64 = s[0].to_u64()
+    if t % 60 == 0 && s[14] > 0.0 {
+        let score: u64 = 2 + s[14].to_u64()
+        s[score] += 1.0
+    }
+    if t % 2700 == 0 {
+        move_zone(mut s)
+    }
+}
+
+// Battle royale: the safe circle closes, and the last one standing takes the match.
+fn royale(mut s: [f32]) {
+    s[20] = std.num.max(6.0, 64.0 - std.num.max(0.0, s[0] - 900.0) * 0.008)
+    let alive: f32 = 0.0
+    let last: f32 = -1.0
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        if s[u + 5] > 0.0 && len(s[u] - s[12], s[u + 2] - s[13]) > s[20] {
+            s[u + 5] = std.num.max(0.0, s[u + 5] - 0.07)
+            if s[u + 5] == 0.0 {
+                s[u + 21] += 1.0
+            }
+        }
+        if s[u + 5] > 0.0 {
+            alive += 1.0
+            last = i.to_f32()
+        }
+    }
+    s[21] = alive
+    if alive <= 1.0 && s[6] == 0.0 {
+        s[22] = last
+        s[6] = 1.0
+    }
+}
+
+/// One 60 Hz tick. Bit i of `humans` means soldier i follows its inputs; the rest are bots.
+@export("step")
+pub fn step(mut s: [f32], input: [f32], humans: u32) {
+    s[0] += 1.0
+    let timed: bool = s[2] > 0.0 && s[0] >= s[2]
+    if timed || s[6] > 0.0 {
+        s[6] += 1.0
+        if s[6] > 480.0 {
+            // Same seed, so the forest on screen stays the one being simulated.
+            init(mut s, s[23].to_u32(), s[2].to_u32(), s[15].to_u32(), s[19].to_u32())
+        }
+        return
+    }
+    // A storm front rolls through about every ninety seconds.
+    s[11] = std.num.clamp(std.f32.sin(s[0] * 0.00115 - 1.3) * 1.6 - 0.3, 0.0, 1.0)
+    step_nades(mut s)
+    for i in 0..UNITS {
+        if !playing(s, i) {
+            continue
+        }
+        let u: u64 = U0 + i * US
+        if s[u + 5] <= 0.0 {
+            s[u + 12] -= 1.0
+            s[u + 19] = 0.0
+            if s[u + 12] <= 0.0 && s[15] != 2.0 {
+                spawn(mut s, i)
+            }
+            continue
+        }
+        s[u + 10] -= 1.0
+        let ammo: f32 = if s[u + 7] == 1.0 { s[u + 9] } else { s[u + 8] }
+        if s[u + 11] > 0.0 {
+            s[u + 11] -= 1.0
+            if s[u + 11] <= 0.0 {
+                if s[u + 7] == 1.0 {
+                    s[u + 9] = 12.0
+                } else {
+                    s[u + 8] = 5.0
+                }
+            }
+        } else if ammo <= 0.0 {
+            s[u + 11] = if s[u + 7] == 1.0 { 70.0 } else { 140.0 }
+        }
+        if (humans >> i.to_u32()) & 1 == 1 {
+            player(mut s, input, i)
+        } else {
+            bot(mut s, i)
+        }
+        settle(mut s, u)
+    }
+    if s[15] == 1.0 {
+        zone_score(mut s)
+    }
+    if s[15] == 2.0 {
+        royale(mut s)
+    }
+}
