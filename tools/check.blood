@@ -1,0 +1,38 @@
+namespace tools.check
+
+// Runs the Blood tests natively. The manifest's --allow-undefined is needed to link the WebAssembly
+// imports but clang refuses it, so the tests run on a copy of the sources without it.
+// Run from the game folder: ..\blood.cmd run tools/check.blood
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let copy: str = std.path.join(std.sys.Env.var("TEMP") ?? ".", "shooter-check")
+        std.sys.Fs.make_dir_all(copy)?
+        // Blank what an earlier run left, so a deleted or renamed source does not linger.
+        let old = std.sys.Fs.list(copy)?
+        for i in 0..old.len() {
+            let name: str = old[i].name.clone()
+            if name.ends_with(".blood") && name != "package.blood" {
+                std.sys.write_text(std.path.join(copy, name), "namespace shooter\n")?
+            }
+        }
+        let entries = std.sys.Fs.list(".")?
+        for i in 0..entries.len() {
+            let name: str = entries[i].name.clone()
+            if name.ends_with(".blood") {
+                let text = std.sys.Fs.read_text(name)?
+                if name == "package.blood" {
+                    text = text.replace(", common: Link { ld_flags: [\"--allow-undefined\"] }", "")
+                }
+                std.sys.write_text(std.path.join(copy, name), text)?
+            }
+        }
+        let cmd = std.sys.command("blood")
+        cmd.args.push("test")
+        cmd.cwd = copy
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        // The test output already says what failed.
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status == (std.sys.Exit.Code { code: 0 }) { 0 } else { 1 }
+    }
+}

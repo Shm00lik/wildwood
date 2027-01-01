@@ -232,6 +232,10 @@ fn spawn(mut s: [f32], i: u64) {
 /// New match: the seed alone decides terrain and forest, so peers only need to share it.
 @export("init")
 pub fn init(mut s: [f32], seed: u32, ticks: u32, mode: u32, size: u32) {
+    new_match(mut s, seed, ticks, mode, size)
+}
+
+fn new_match(mut s: [f32], seed: u32, ticks: u32, mode: u32, size: u32) {
     for i in 0..P0 {
         s[i] = 0.0
     }
@@ -771,13 +775,17 @@ fn royale(mut s: [f32]) {
 /// One 60 Hz tick. Bit i of `humans` means soldier i follows its inputs; the rest are bots.
 @export("step")
 pub fn step(mut s: [f32], input: [f32], humans: u32) {
+    advance(mut s, input, humans)
+}
+
+fn advance(mut s: [f32], input: [f32], humans: u32) {
     s[0] += 1.0
     let timed: bool = s[2] > 0.0 && s[0] >= s[2]
     if timed || s[6] > 0.0 {
         s[6] += 1.0
         if s[6] > 480.0 {
             // Same seed, so the forest on screen stays the one being simulated.
-            init(mut s, s[23].to_u32(), s[2].to_u32(), s[15].to_u32(), s[19].to_u32())
+            new_match(mut s, s[23].to_u32(), s[2].to_u32(), s[15].to_u32(), s[19].to_u32())
         }
         return
     }

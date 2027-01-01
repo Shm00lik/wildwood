@@ -1,0 +1,562 @@
+namespace shooter
+
+// Scenery, effects and sound for the page: the numbers behind what three.js and WebAudio draw and play.
+
+const DROPS: u64 = 2500
+const SHEET: u64 = 512
+
+@export("world_ground")
+pub fn world_ground(s: [f32], x: f64, z: f64) -> f64 {
+    let gx: f64 = std.f64.min(95.999, std.f64.max(0.0, x + 48.0))
+    let gz: f64 = std.f64.min(95.999, std.f64.max(0.0, z + 48.0))
+    let ix: f64 = std.f64.floor(gx)
+    let iz: f64 = std.f64.floor(gz)
+    let k: u64 = T0 + iz.to_u64() * SIDE + ix.to_u64()
+    let a: f64 = gx - ix
+    let b: f64 = gz - iz
+    (s[k].to_f64() * (1.0 - a) + s[k + 1].to_f64() * a) * (1.0 - b) + (s[k + SIDE].to_f64() * (1.0 - a) + s[k + SIDE + 1].to_f64() * a) * b
+}
+
+// Park-Miller, the generator the page always used to plant the scenery; the state lives in the caller's buffer.
+fn world_rnd(mut rng: [f64]) -> f64 {
+    let next: u64 = rng[0].to_u64() * 16807 % 2147483647
+    rng[0] = next.to_f64()
+    next.to_f64() / 2147483647.0
+}
+
+// Hills past the play area.
+fn world_outside(x: f64, z: f64) -> f64 {
+    std.f64.max(0.0, std.f64.max(std.f64.copysign(x, 1.0), std.f64.copysign(z, 1.0)) - 47.0)
+}
+
+// Where the trees stand: prop indices of kinds 0..2.
+fn world_trunks(s: [f32]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..s[5].to_u64() {
+        let p: u64 = P0 + i * 5
+        if s[p + 4] < 3.0 {
+            found.push(p)
+        }
+    }
+    found
+}
+
+// Heights, vertex colours and leaf-litter mix for the ground mesh.
+@export("world_terrain")
+pub fn world_terrain(s: [f32], mut pos: [f32], mut color: [f32], mut litter: [f32]) {
+    let trunks: Vec<u64> = world_trunks(s)
+    for i in 0..litter.len() {
+        let x: f64 = pos[i * 3].to_f64()
+        let z: f64 = pos[i * 3 + 2].to_f64()
+        let out: f64 = world_outside(x, z)
+        let y: f64 = world_ground(s, x, z) + out * 0.22 + std.f64.sin(x * 0.11) * std.f64.sin(z * 0.09) * out * 0.12
+        pos[i * 3 + 1] = y.to_f32()
+        let patch: f64 = std.f64.sin(x * 0.23 + z * 0.11) * std.f64.sin(z * 0.19 - x * 0.07)
+        let mix: f64 = patch * 0.5 + 0.5
+        let r: f64 = 0.27 + (0.48 - 0.27) * mix
+        let g: f64 = 0.42 + (0.45 - 0.42) * mix
+        let b: f64 = 0.17 + (0.28 - 0.17) * mix
+        if y < -1.1 + 0.35 {
+            r = 0.55
+            g = 0.5
+            b = 0.42
+        }
+        let cover: f64 = 0.0
+        for p in trunks {
+            let dx: f64 = x - s[p].to_f64()
+            let dz: f64 = z - s[p + 1].to_f64()
+            let d: f64 = dx * dx + dz * dz
+            if d < 12.0 {
+                cover = std.f64.max(cover, 1.0 - d / 12.0)
+            }
+        }
+        if out > 0.0 {
+            cover = 0.6
+        }
+        let shade: f64 = 1.0 - cover * 0.25
+        color[i * 3] = (r * shade).to_f32()
+        color[i * 3 + 1] = (g * shade).to_f32()
+        color[i * 3 + 2] = (b * shade).to_f32()
+        litter[i] = std.f64.min(1.0, cover * 1.5 + std.f64.max(0.0, patch) * 0.6).to_f32()
+    }
+}
+
+// Every prop Blood planted plus a wall of extra trees beyond the border.
+// Seven numbers each: kind, x, y, z, turn, scale, block radius. Returns how many.
+@export("world_props")
+pub fn world_props(s: [f32], mut out: [f64]) -> u32 {
+    let count: u64 = s[5].to_u64()
+    for i in 0..count {
+        let p: u64 = P0 + i * 5
+        let x: f64 = s[p].to_f64()
+        let z: f64 = s[p + 1].to_f64()
+        let turn: f64 = x * 13.7 + z * 7.3
+        let o: u64 = i * 7
+        out[o] = s[p + 4].to_f64()
+        out[o + 1] = x
+        out[o + 2] = world_ground(s, x, z) - 0.08
+        out[o + 3] = z
+        out[o + 4] = turn - std.f64.trunc(turn / 6.28) * 6.28
+        out[o + 5] = 0.85 + std.f64.copysign(std.f64.sin(x * 3.1 + z), 1.0) * 0.35
+        out[o + 6] = s[p + 2].to_f64()
+    }
+    for i in 0..260 {
+        let a: f64 = i.to_f64() * 2.39996
+        let d: f64 = 52.0 + (i % 37).to_f64()
+        let x: f64 = std.f64.cos(a) * d * 1.1
+        let z: f64 = std.f64.sin(a) * d * 1.1
+        let o: u64 = (count + i) * 7
+        out[o] = if i % 3 == 0 { 1.0 } else { 0.0 }
+        out[o + 1] = x
+        out[o + 2] = world_ground(s, x, z) + world_outside(x, z) * 0.22 - 0.4
+        out[o + 3] = z
+        out[o + 4] = a
+        out[o + 5] = 1.0 + (i % 5).to_f64() * 0.12
+        out[o + 6] = 0.0
+    }
+    (count + 260).to_u32()
+}
+
+fn world_hue(p: f64, q: f64, at: f64) -> f64 {
+    let t: f64 = at
+    if t < 0.0 {
+        t += 1.0
+    }
+    if t > 1.0 {
+        t -= 1.0
+    }
+    if t < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * t
+    }
+    if t < 0.5 {
+        return q
+    }
+    if t < 2.0 / 3.0 {
+        return p + (q - p) * 6.0 * (2.0 / 3.0 - t)
+    }
+    p
+}
+
+// THREE.Color.setHSL for the inputs used here (hue, saturation and lightness all within 0..1).
+fn world_hsl(mut out: [f64], at: u64, h: f64, s: f64, l: f64) {
+    let q: f64 = if l <= 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p: f64 = 2.0 * l - q
+    out[at] = world_hue(p, q, h + 1.0 / 3.0)
+    out[at + 1] = world_hue(p, q, h)
+    out[at + 2] = world_hue(p, q, h - 1.0 / 3.0)
+}
+
+// Plant positions on dry ground, optionally huddled round trunks. Eight each: x, y, z, turn, scale, r, g, b.
+@export("world_spots")
+pub fn world_spots(s: [f32], mut rng: [f64], around: u32, mut out: [f64]) {
+    let trunks: Vec<u64> = world_trunks(s)
+    let count: u64 = out.len() / 8
+    let n: u64 = 0
+    while n < count {
+        let x: f64 = world_rnd(mut rng) * 96.0 - 48.0
+        let z: f64 = world_rnd(mut rng) * 96.0 - 48.0
+        if around != 0 {
+            let p: u64 = trunks[std.f64.floor(world_rnd(mut rng) * trunks.len().to_f64()).to_u64()]
+            x = s[p].to_f64() + (world_rnd(mut rng) - 0.5) * 4.0
+            z = s[p + 1].to_f64() + (world_rnd(mut rng) - 0.5) * 4.0
+        }
+        let y: f64 = world_ground(s, x, z)
+        if y < -1.1 + 0.25 {
+            continue
+        }
+        let o: u64 = n * 8
+        out[o] = x
+        out[o + 1] = y - 0.03
+        out[o + 2] = z
+        out[o + 3] = world_rnd(mut rng) * 6.28
+        out[o + 4] = 0.7 + world_rnd(mut rng) * 0.7
+        let h: f64 = 0.17 + world_rnd(mut rng) * 0.12
+        let l: f64 = 0.68 + world_rnd(mut rng) * 0.25
+        world_hsl(mut out, o + 5, h, 0.35, l)
+        n += 1
+    }
+}
+
+// The short grass is darker than the plants.
+@export("world_fill_colors")
+pub fn world_fill_colors(mut rng: [f64], mut spots: [f64]) {
+    for i in 0..spots.len() / 8 {
+        let h: f64 = 0.2 + world_rnd(mut rng) * 0.07
+        let l: f64 = 0.2 + world_rnd(mut rng) * 0.12
+        world_hsl(mut spots, i * 8 + 5, h, 0.4, l)
+    }
+}
+
+// A column-major matrix: turned about the up axis, scaled `s` sideways and `sy` upwards.
+fn world_matrix(mut m: [f32], at: u64, x: f64, y: f64, z: f64, turn: f64, s: f64, sy: f64) {
+    let c: f32 = (std.f64.cos(turn) * s).to_f32()
+    let n: f32 = (std.f64.sin(turn) * s).to_f32()
+    let o: u64 = at * 16
+    for k in 0..16 {
+        m[o + k] = 0.0
+    }
+    m[o] = c
+    m[o + 2] = 0.0 - n
+    m[o + 5] = sy.to_f32()
+    m[o + 8] = n
+    m[o + 10] = c
+    m[o + 12] = x.to_f32()
+    m[o + 13] = y.to_f32()
+    m[o + 14] = z.to_f32()
+    m[o + 15] = 1.0
+}
+
+// Groups spots (x, y, z, turn, scale) into square map cells, in order of first appearance, so each cell
+// can be culled on its own. order[j] is the spot drawn j-th, counts[c] the size of cell c. Returns the cells.
+@export("world_instances")
+pub fn world_instances(spots: [f64], size: f64, mut mats: [f32], mut order: [u32], mut counts: [u32]) -> u32 {
+    let keys_x: Vec<f64> = []
+    let keys_z: Vec<f64> = []
+    let cell: Vec<u64> = []
+    for i in 0..spots.len() / 5 {
+        let x: f64 = std.f64.floor(spots[i * 5] / size)
+        let z: f64 = std.f64.floor(spots[i * 5 + 2] / size)
+        let c: u64 = 0
+        while c < keys_x.len() && (keys_x[c] != x || keys_z[c] != z) {
+            c += 1
+        }
+        if c == keys_x.len() {
+            keys_x.push(x)
+            keys_z.push(z)
+        }
+        cell.push(c)
+    }
+    let j: u64 = 0
+    for c in 0..keys_x.len() {
+        let start: u64 = j
+        for i in 0..cell.len() {
+            if cell[i] == c {
+                let p: u64 = i * 5
+                world_matrix(mut mats, j, spots[p], spots[p + 1], spots[p + 2], spots[p + 3], spots[p + 4], spots[p + 4])
+                order[j] = i.to_u32()
+                j += 1
+            }
+        }
+        counts[c] = (j - start).to_u32()
+    }
+    keys_x.len().to_u32()
+}
+
+// Leaf LOD: every other pair of quads, grown about its middle to the same total area, after the full set.
+// `a` holds one vertex attribute, `n` numbers per vertex; `out` has room for twice as much. Returns the quads kept.
+@export("world_thin")
+pub fn world_thin(a: [f32], n: u32, grown: u32, mut out: [f32]) -> u32 {
+    let w: u64 = n.to_u64()
+    let quads: u64 = a.len() / (4 * w)
+    for i in 0..a.len() {
+        out[i] = a[i]
+    }
+    let kept: u64 = 0
+    for q in 0..quads {
+        if q % 4 >= 2 {
+            continue
+        }
+        for k in 0..w {
+            let c: f64 = (a[q * 4 * w + k].to_f64() + a[(q * 4 + 2) * w + k].to_f64()) / 2.0
+            for v in 0..4 {
+                let x: f64 = a[(q * 4 + v) * w + k].to_f64()
+                let value: f64 = if grown != 0 { c + (x - c) * std.f64.sqrt(2.0) } else { x }
+                out[((quads + kept) * 4 + v) * w + k] = value.to_f32()
+            }
+        }
+        kept += 1
+    }
+    kept.to_u32()
+}
+
+@export("world_thin_index")
+pub fn world_thin_index(quads: u32, mut out: [u32]) {
+    let corners: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    for i in 0..out.len() {
+        out[i] = (quads + (i / 6).to_u32()) * 4 + corners[i % 6]
+    }
+}
+
+// One tuft of seven grass blades: 21 vertices.
+@export("world_tuft")
+pub fn world_tuft(mut pos: [f32], mut shade: [f32], mut normal: [f32], mut index: [u32]) {
+    for b in 0..7 {
+        let f: f64 = b.to_f64()
+        let a: f64 = f * 0.9
+        let cx: f64 = std.f64.cos(a) * 0.08
+        let cz: f64 = std.f64.sin(a * 1.7) * 0.08
+        let lean: f64 = std.f64.cos(a * 2.3) * 0.09
+        let h: f64 = 0.1 + (b % 3).to_f64() * 0.05
+        let o: u64 = b * 9
+        pos[o] = (cx - 0.007).to_f32()
+        pos[o + 1] = 0.0
+        pos[o + 2] = cz.to_f32()
+        pos[o + 3] = (cx + 0.007).to_f32()
+        pos[o + 4] = 0.0
+        pos[o + 5] = cz.to_f32()
+        pos[o + 6] = (cx + lean).to_f32()
+        pos[o + 7] = h.to_f32()
+        pos[o + 8] = (cz + lean * 0.6).to_f32()
+        for k in 0..6 {
+            shade[o + k] = 0.6
+        }
+        shade[o + 6] = 1.2
+        shade[o + 7] = 1.25
+        shade[o + 8] = 1.0
+        for v in 0..3 {
+            let at: u64 = b * 3 + v
+            normal[at * 3] = 0.0
+            normal[at * 3 + 1] = 1.0
+            normal[at * 3 + 2] = 0.0
+            index[at] = at.to_u32()
+        }
+    }
+}
+
+// ---- Textures.
+
+// Copies the red channel of the mask into the colour image's alpha.
+@export("world_alpha")
+pub fn world_alpha(mut px: [u8], mask: [u8]) {
+    for i in 0..px.len() / 4 {
+        px[i * 4 + 3] = mask[i * 4]
+    }
+}
+
+// Where each twig of a foliage spray is drawn on the 512 sheet. Five each: x, y, angle, height, brightness.
+@export("world_spray_layout")
+pub fn world_spray_layout(mut rng: [f64], fan: u32, mut out: [f64]) {
+    let count: u64 = out.len() / 5
+    let side: f64 = SHEET.to_f64()
+    let tall: f64 = if fan != 0 { 0.46 } else { 0.24 }
+    for i in 0..count {
+        let up: f64 = i.to_f64() / count.to_f64()
+        let h: f64 = side * tall * (0.75 + world_rnd(mut rng) * 0.5)
+        let spread: f64 = if fan != 0 { 0.35 } else { 0.55 }
+        out[i * 5] = side / 2.0 + (world_rnd(mut rng) - 0.5) * side * spread
+        let climb: f64 = if fan != 0 { 0.5 } else { 0.68 }
+        out[i * 5 + 1] = side * (1.0 - up * climb)
+        let swing: f64 = if fan != 0 { 2.4 } else { 2.9 }
+        out[i * 5 + 2] = (world_rnd(mut rng) - 0.5) * swing
+        out[i * 5 + 3] = h
+        out[i * 5 + 4] = 0.75 + world_rnd(mut rng) * 0.6
+    }
+}
+
+// Flips the sheet upright for WebGL. Clear pixels take the average colour so distant mipmaps do not
+// turn black at the edges.
+@export("world_spray_finish")
+pub fn world_spray_finish(px: [u8], mut out: [u8]) {
+    let sum: Vec<u64> = [0, 0, 0]
+    let n: u64 = 0
+    for i in 0..SHEET * SHEET {
+        if px[i * 4 + 3] > 200 {
+            for k in 0..3 {
+                sum[k] += px[i * 4 + k].to_u64()
+            }
+            n += 1
+        }
+    }
+    let average: Vec<u8> = [0, 0, 0]
+    if n > 0 {
+        for k in 0..3 {
+            average[k] = (sum[k] / n).to_u8()
+        }
+    }
+    for y in 0..SHEET {
+        for x in 0..SHEET {
+            let i: u64 = (y * SHEET + x) * 4
+            let o: u64 = ((SHEET - 1 - y) * SHEET + x) * 4
+            let clear: bool = px[i + 3] < 24
+            for k in 0..3 {
+                out[o + k] = if clear { average[k] } else { px[i + k] }
+            }
+            out[o + 3] = px[i + 3]
+        }
+    }
+}
+
+// Leather grain: grey speckle between 70% and 100% lightness.
+@export("world_grain")
+pub fn world_grain(mut rng: [f64], mut px: [u8]) {
+    for i in 0..px.len() / 4 {
+        let grey: u8 = std.f64.round((70.0 + world_rnd(mut rng) * 30.0) * 2.55).to_u8()
+        px[i * 4] = grey
+        px[i * 4 + 1] = grey
+        px[i * 4 + 2] = grey
+        px[i * 4 + 3] = 255
+    }
+}
+
+// ---- Sound. The page filters and plays; these are the samples and the settings per sound.
+
+@export("world_noise")
+pub fn world_noise(mut rng: [f64], mut out: [f32]) {
+    for i in 0..out.len() {
+        out[i] = (world_rnd(mut rng) * 2.0 - 1.0).to_f32()
+    }
+}
+
+// A gunshot heard from (dx, dz) away: volume, low-pass cutoff, length.
+@export("world_shot")
+pub fn world_shot(mine: u32, dx: f64, dz: f64, mut out: [f64]) {
+    let d: f64 = std.f64.hypot(dx, dz)
+    out[0] = if mine != 0 { 0.45 } else { 0.4 / (1.0 + d / 7.0) }
+    out[1] = if mine != 0 { 2200.0 } else { 2600.0 / (1.0 + d / 20.0) }
+    out[2] = 0.28
+}
+
+// ---- Effects.
+
+// Storm strength and the clock set the weather. Ten numbers: wind time, gust, water u, water v, fog density,
+// sky brightness, sun, exposure, rain loudness, raindrops drawn.
+@export("world_weather")
+pub fn world_weather(storm: f64, now: f64, mut out: [f64]) {
+    out[0] = now / 1000.0
+    out[1] = 1.0 + storm * 2.5
+    out[2] = now / 26000.0
+    out[3] = now / 9000.0
+    out[4] = 0.014 + storm * 0.032
+    out[5] = 1.0 - storm * 0.65
+    out[6] = 3.2 - storm * 2.5
+    out[7] = 1.08 - storm * 0.2
+    out[8] = storm * 0.12
+    out[9] = std.f64.floor(DROPS.to_f64() * storm)
+}
+
+// Raindrops in a box that follows the camera: x, height, z.
+@export("world_drops")
+pub fn world_drops(mut rng: [f64], mut drops: [f64]) {
+    for i in 0..drops.len() / 3 {
+        drops[i * 3] = world_rnd(mut rng) * 40.0 - 20.0
+        drops[i * 3 + 1] = world_rnd(mut rng) * 18.0
+        drops[i * 3 + 2] = world_rnd(mut rng) * 40.0 - 20.0
+    }
+}
+
+// Lets the drops fall and writes each as a short slanted line.
+@export("world_rain")
+pub fn world_rain(mut drops: [f64], dt: f64, cx: f64, cy: f64, cz: f64, mut lines: [f32]) {
+    for i in 0..drops.len() / 3 {
+        let h: f64 = drops[i * 3 + 1] - dt * 19.0
+        if h < 0.0 {
+            h += 18.0
+        }
+        drops[i * 3 + 1] = h
+        let x: f64 = cx + drops[i * 3]
+        let y: f64 = cy - 6.0 + h
+        let z: f64 = cz + drops[i * 3 + 2]
+        let o: u64 = i * 6
+        lines[o] = x.to_f32()
+        lines[o + 1] = y.to_f32()
+        lines[o + 2] = z.to_f32()
+        lines[o + 3] = (x + 0.03).to_f32()
+        lines[o + 4] = (y + 0.55).to_f32()
+        lines[o + 5] = z.to_f32()
+    }
+}
+
+// The flock flushed by gunfire, `fly` seconds after it took off.
+@export("world_birds")
+pub fn world_birds(s: [f32], fly: f64, now: f64, mut mats: [f32]) {
+    let x: f64 = s[17].to_f64()
+    let z: f64 = s[18].to_f64()
+    let low: f64 = world_ground(s, x, z) + 4.0
+    for i in 0..mats.len() / 16 {
+        let a: f64 = i.to_f64() * 2.4
+        let spread: f64 = 1.0 + fly * (2.5 + (i % 5).to_f64() * 0.7)
+        let y: f64 = low + fly * (2.6 + (i % 7).to_f64() * 0.35)
+        let flap: f64 = 1.0 + std.f64.sin(now / 45.0 + i.to_f64()) * 7.0
+        world_matrix(mut mats, i, x + std.f64.cos(a) * spread, y, z + std.f64.sin(a) * spread, std.f64.HALF_PI - a, 1.0, flap)
+    }
+}
+
+// A bullet trail from soldier `u`'s chest to where the shot ended: from x y z, to x y z, opacity.
+@export("world_tracer")
+pub fn world_tracer(s: [f32], u: u32, age: f64, mut out: [f64]) {
+    let p: u64 = u.to_u64()
+    let yaw: f64 = s[p + 3].to_f64()
+    out[0] = s[p].to_f64() - std.f64.sin(yaw) * 0.8
+    out[1] = s[p + 1].to_f64() + 1.35
+    out[2] = s[p + 2].to_f64() - std.f64.cos(yaw) * 0.8
+    out[3] = s[p + 14].to_f64()
+    out[4] = s[p + 15].to_f64()
+    out[5] = s[p + 16].to_f64()
+    out[6] = 1.0 - age / 4.0
+}
+
+// Grenades and their explosions seen from the camera. Twelve numbers each: in flight, x, y, z, bursting,
+// fireball size, fireball opacity, light, debris spread, debris height, debris opacity, loudness.
+// Returns how hard the nearest burst shakes the view.
+@export("world_nades")
+pub fn world_nades(s: [f32], cx: f64, cy: f64, cz: f64, playing: u32, mut out: [f64]) -> f64 {
+    let t: f64 = s[0].to_f64()
+    let quake: f64 = 0.0
+    for i in 0..out.len() / 12 {
+        let g: u64 = G0 + i * GS
+        let o: u64 = i * 12
+        let at: f64 = s[g + 8].to_f64()
+        let age: f64 = (t - at) / 60.0
+        let boom: bool = at > 0.0 && age >= 0.0 && age < 1.2 && playing != 0
+        out[o] = if s[g + 6] > 0.0 { 1.0 } else { 0.0 }
+        out[o + 1] = s[g].to_f64()
+        out[o + 2] = s[g + 1].to_f64()
+        out[o + 3] = s[g + 2].to_f64()
+        out[o + 4] = if boom { 1.0 } else { 0.0 }
+        if !boom {
+            continue
+        }
+        let dx: f64 = out[o + 1] - cx
+        let dy: f64 = out[o + 2] - cy
+        let dz: f64 = out[o + 3] - cz
+        let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        out[o + 5] = 0.4 + std.f64.sqrt(age) * 3.2
+        out[o + 6] = std.f64.max(0.0, 1.0 - age * 3.0)
+        out[o + 7] = std.f64.max(0.0, 90.0 * (1.0 - age * 2.5))
+        out[o + 8] = age * 7.0
+        out[o + 9] = std.f64.max(0.1, age * 9.0 - age * age * 9.0)
+        out[o + 10] = 1.0 - age / 1.2
+        out[o + 11] = 1.0 / (1.0 + d / 12.0)
+        quake = std.f64.max(quake, std.f64.max(0.0, 1.0 - age * 2.0) * std.f64.max(0.0, 1.0 - d / 20.0))
+    }
+    quake
+}
+
+// The fixed cloud of debris points one explosion throws.
+@export("world_debris")
+pub fn world_debris(mut out: [f32]) {
+    for i in 0..out.len() {
+        let spread: f64 = if i % 3 == 1 { 0.8 } else { 1.0 }
+        out[i] = (std.f64.sin(i.to_f64() * 12.9898) * spread).to_f32()
+    }
+}
+
+// ---- Level of detail.
+
+// How far the camera is from the nearest edge of a bounding sphere (x, y, z, radius).
+fn world_gap(spheres: [f64], at: u64, cx: f64, cy: f64, cz: f64) -> f64 {
+    let dx: f64 = spheres[at] - cx
+    let dy: f64 = spheres[at + 1] - cy
+    let dz: f64 = spheres[at + 2] - cz
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz) - spheres[at + 3]
+}
+
+// Detail plants: six numbers per cell (sphere, range, instances) in, visible and instance count out.
+// Grass thins to half towards the edge of its range.
+@export("world_cull")
+pub fn world_cull(cells: [f64], cx: f64, cy: f64, cz: f64, reach: f64, density: f64, mut out: [u32]) {
+    for i in 0..cells.len() / 6 {
+        let d: f64 = world_gap(cells, i * 6, cx, cy, cz) / (cells[i * 6 + 4] * reach)
+        let thinning: f64 = 1.0 - 0.5 * std.f64.min(1.0, std.f64.max(0.0, (d - 0.35) / 0.65))
+        out[i * 2] = if d < 1.0 { 1 } else { 0 }
+        out[i * 2 + 1] = std.f64.floor(cells[i * 6 + 5] * density * thinning).to_u32()
+    }
+}
+
+// Which leaf clusters are far enough to draw thinned.
+@export("world_far")
+pub fn world_far(spheres: [f64], cx: f64, cy: f64, cz: f64, reach: f64, mut out: [u8]) {
+    for i in 0..out.len() {
+        out[i] = if world_gap(spheres, i * 4, cx, cy, cz) > 24.0 * reach { 1 } else { 0 }
+    }
+}

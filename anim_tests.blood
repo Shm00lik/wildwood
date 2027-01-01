@@ -1,0 +1,84 @@
+namespace shooter
+
+fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+fn anim_world() -> Vec<f32> {
+    let s: Vec<f32> = Vec.filled(416, 0.0)
+    s[32 + 5] = 100.0
+    s
+}
+
+test "a running soldier blends into the run clip and a dead one falls" {
+    let s: Vec<f32> = anim_world()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    s[32 + 19] = 6.0
+    for i in 0..120 {
+        s[32 + 2] = -0.1 * i.to_f32()
+        pose_soldier(mut p, s, 0, 0.016)
+    }
+    assert near(p[5], 1.0)
+    assert near(p[4], 0.0)
+    assert near(p[8], 0.0)
+    assert p[9] >= 0.0 && p[9] < 1.0
+    // Standing still for a long while keeps the direction last travelled.
+    s[32 + 19] = 0.0
+    for _ in 0..600 {
+        pose_soldier(mut p, s, 0, 0.016)
+    }
+    assert p[1] < 0.0
+    s[32 + 19] = 6.0
+    s[32 + 5] = 0.0
+    for _ in 0..60 {
+        pose_soldier(mut p, s, 0, 0.016)
+    }
+    assert near(p[11], 1.5)
+    assert p[21] == 0.0
+}
+
+test "the elbow keeps both bone lengths" {
+    let r: [f32] = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0].to_vec()
+    let v: Vec<f32> = r.to_vec()
+    place_elbow(mut v)
+    assert near(dist(v[15], v[16], v[17]), 1.0)
+    assert near(dist(v[15], v[16], v[17] - 1.2), 1.0)
+    assert v[16] < 0.0
+}
+
+test "aiming raises the rifle to the scope and reloading shows a cartridge" {
+    let s: Vec<f32> = anim_world()
+    s[0] = 100.0
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    for _ in 0..60 {
+        pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 1, 1)
+    }
+    assert v[26] == 1.0
+    assert v[19] == 0.0
+    s[32 + 11] = 84.0
+    pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+    assert v[13] == 1.0
+}
+
+test "a shot kicks the camera and crouching lowers it" {
+    let s: Vec<f32> = anim_world()
+    s[32 + 13] = 10.0
+    s[32 + 18] = 1.0
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    c[0] = 1.62
+    c[2] = 74.0
+    c[3] = -1000.0
+    for _ in 0..60 {
+        pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    }
+    assert near(c[4], 0.06)
+    assert near(c[6], 1.05)
+}
+
+test "a two joint finger is two balls and a segment" {
+    let chain: [f32] = [1.0f32, 0.5, 0.25, 1.0, 0.02, 0.01, 2.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0].to_vec()
+    let out: Vec<f32> = Vec.filled(96002, 0.0)
+    glove(chain, mut out)
+    assert out[0] == 253.0
+    assert out[1] == 1080.0
+}

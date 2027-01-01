@@ -1,0 +1,180 @@
+namespace shooter
+
+// Gloves: rounded, tapering finger chains built as one mesh, once at load.
+// The vertex order matches three.js SphereGeometry(10, 8) and open CylinderGeometry(10, 4) merged.
+//
+// `chains`: repeated [red, green, blue, slim, first radius, last radius, joint count, x y z per joint].
+// `out`: 0 vertex count, 1 index count, then positions, normals (GLOVE_VERTS * 3 each), uvs (* 2),
+// colours (* 3) and the triangle indices.
+const GLOVE_VERTS: u64 = 6000
+const POS: u64 = 2
+const NRM: u64 = POS + GLOVE_VERTS * 3
+const UVS: u64 = NRM + GLOVE_VERTS * 3
+const COL: u64 = UVS + GLOVE_VERTS * 2
+const IDX: u64 = COL + GLOVE_VERTS * 3
+
+fn vertex(mut out: [f32], x: f32, y: f32, z: f32, u: f32, v: f32) {
+    let n: u64 = out[0].to_u64()
+    assert n < GLOVE_VERTS
+    out[POS + n * 3] = x
+    out[POS + n * 3 + 1] = y
+    out[POS + n * 3 + 2] = z
+    out[UVS + n * 2] = u
+    out[UVS + n * 2 + 1] = v
+    out[0] += 1.0
+}
+
+fn triangle(mut out: [f32], a: u64, b: u64, c: u64) {
+    let n: u64 = out[1].to_u64()
+    out[IDX + n] = a.to_f32()
+    out[IDX + n + 1] = b.to_f32()
+    out[IDX + n + 2] = c.to_f32()
+    out[1] += 3.0
+}
+
+fn ball(mut out: [f32], cx: f32, cy: f32, cz: f32, r: f32) {
+    let first: u64 = out[0].to_u64()
+    for iy in 0..9 {
+        let v: f32 = iy.to_f32() / 8.0
+        let shift: f32 = if iy == 0 { 0.05 } else if iy == 8 { -0.05 } else { 0.0 }
+        for ix in 0..11 {
+            let u: f32 = ix.to_f32() / 10.0
+            let x: f32 = -std.f32.cos(u * std.f32.TAU) * std.f32.sin(v * std.f32.PI)
+            let y: f32 = std.f32.cos(v * std.f32.PI)
+            let z: f32 = std.f32.sin(u * std.f32.TAU) * std.f32.sin(v * std.f32.PI)
+            let n: u64 = out[0].to_u64()
+            vertex(mut out, cx + r * x, cy + r * y, cz + r * z, u + shift, 1.0 - v)
+            out[NRM + n * 3] = x
+            out[NRM + n * 3 + 1] = y
+            out[NRM + n * 3 + 2] = z
+        }
+    }
+    for iy in 0..8 {
+        for ix in 0..10 {
+            let b: u64 = first + iy * 11 + ix
+            let a: u64 = b + 1
+            let c: u64 = b + 11
+            let d: u64 = c + 1
+            if iy != 0 {
+                triangle(mut out, a, b, d)
+            }
+            if iy != 7 {
+                triangle(mut out, b, c, d)
+            }
+        }
+    }
+}
+
+// Add the face normal of a triangle to its three corners.
+fn facet(mut out: [f32], a: u64, b: u64, c: u64) {
+    let pa: u64 = POS + a * 3
+    let pb: u64 = POS + b * 3
+    let pc: u64 = POS + c * 3
+    let ux: f32 = out[pc] - out[pb]
+    let uy: f32 = out[pc + 1] - out[pb + 1]
+    let uz: f32 = out[pc + 2] - out[pb + 2]
+    let wx: f32 = out[pa] - out[pb]
+    let wy: f32 = out[pa + 1] - out[pb + 1]
+    let wz: f32 = out[pa + 2] - out[pb + 2]
+    add3(mut out, NRM + a * 3, uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx)
+    add3(mut out, NRM + b * 3, uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx)
+    add3(mut out, NRM + c * 3, uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx)
+    triangle(mut out, a, b, c)
+}
+
+fn add3(mut out: [f32], at: u64, x: f32, y: f32, z: f32) {
+    out[at] += x
+    out[at + 1] += y
+    out[at + 2] += z
+}
+
+// Turn the vector at `at` by the unit quaternion (qx, 0, qz, qw), then move it.
+fn place(mut out: [f32], at: u64, qx: f32, qz: f32, qw: f32, mx: f32, my: f32, mz: f32) {
+    let x: f32 = out[at]
+    let y: f32 = out[at + 1]
+    let z: f32 = out[at + 2]
+    let tx: f32 = -2.0 * qz * y
+    let ty: f32 = 2.0 * (qz * x - qx * z)
+    let tz: f32 = 2.0 * qx * y
+    out[at] = x + qw * tx - qz * ty + mx
+    out[at + 1] = y + qw * ty + qz * tx - qx * tz + my
+    out[at + 2] = z + qw * tz + qx * ty + mz
+}
+
+// A finger segment from joint `a` to joint `b`, pinched a little in the middle.
+fn segment(mut out: [f32], chains: [f32], a: u64, b: u64, ra: f32, rb: f32) {
+    let dx: f32 = chains[b] - chains[a]
+    let dy: f32 = chains[b + 1] - chains[a + 1]
+    let dz: f32 = chains[b + 2] - chains[a + 2]
+    let len: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let first: u64 = out[0].to_u64()
+    for row in 0..5 {
+        let v: f32 = row.to_f32() / 4.0
+        let y: f32 = len / 2.0 - v * len
+        let radius: f32 = v * (ra - rb) + rb
+        let waist: f32 = 1.0 - 0.1 * std.f32.sin((y / len + 0.5) * std.f32.PI)
+        for ix in 0..11 {
+            let u: f32 = ix.to_f32() / 10.0
+            let n: u64 = out[0].to_u64()
+            vertex(mut out, radius * std.f32.sin(u * std.f32.TAU) * waist, y, radius * std.f32.cos(u * std.f32.TAU) * waist, u, 1.0 - v)
+            out[NRM + n * 3] = 0.0
+            out[NRM + n * 3 + 1] = 0.0
+            out[NRM + n * 3 + 2] = 0.0
+        }
+    }
+    for ix in 0..10 {
+        for row in 0..4 {
+            let top: u64 = first + row * 11 + ix
+            let low: u64 = top + 11
+            facet(mut out, top, low, top + 1)
+            facet(mut out, low, low + 1, top + 1)
+        }
+    }
+    // Lay the segment's +Y along the joints.
+    let up: f32 = dy / len + 1.0
+    let flip: bool = up < 0.00000001
+    let qx: f32 = if flip { 0.0 } else { dz / len }
+    let qz: f32 = if flip { 1.0 } else { -dx / len }
+    let qw: f32 = if flip { 0.0 } else { up }
+    let q: f32 = std.f32.sqrt(qx * qx + qz * qz + qw * qw)
+    for n in first..out[0].to_u64() {
+        let at: u64 = NRM + n * 3
+        let l: f32 = std.f32.sqrt(out[at] * out[at] + out[at + 1] * out[at + 1] + out[at + 2] * out[at + 2])
+        let unit: f32 = if l > 0.0 { l } else { 1.0 }
+        out[at] = out[at] / unit
+        out[at + 1] = out[at + 1] / unit
+        out[at + 2] = out[at + 2] / unit
+        place(mut out, at, qx / q, qz / q, qw / q, 0.0, 0.0, 0.0)
+        place(mut out, POS + n * 3, qx / q, qz / q, qw / q, (chains[a] + chains[b]) / 2.0, (chains[a + 1] + chains[b + 1]) / 2.0, (chains[a + 2] + chains[b + 2]) / 2.0)
+    }
+}
+
+@export("anim_glove")
+pub fn glove(chains: [f32], mut out: [f32]) {
+    out[0] = 0.0
+    out[1] = 0.0
+    loop (at: u64 = 0) {
+        if at >= chains.len() {
+            break
+        }
+        let joints: u64 = chains[at + 6].to_u64()
+        let first: u64 = out[0].to_u64()
+        let last: f32 = 0.0
+        for i in 0..joints {
+            let j: u64 = at + 7 + i * 3
+            let t: f32 = i.to_f32() / std.f32.max(1.0, joints.to_f32() - 1.0)
+            let r: f32 = (chains[at + 4] + (chains[at + 5] - chains[at + 4]) * t) * chains[at + 3]
+            ball(mut out, chains[j], chains[j + 1], chains[j + 2], r)
+            if i > 0 {
+                segment(mut out, chains, j - 3, j, last, r)
+            }
+            last = r
+        }
+        for n in first..out[0].to_u64() {
+            out[COL + n * 3] = chains[at]
+            out[COL + n * 3 + 1] = chains[at + 1]
+            out[COL + n * 3 + 2] = chains[at + 2]
+        }
+        continue(at + 7 + joints * 3)
+    }
+}

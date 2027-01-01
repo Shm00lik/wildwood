@@ -24,20 +24,27 @@ Headshots do two and a half times the damage. Five seconds without being hit sta
 
 ## How it works
 
+Nearly all the logic is Blood, compiled to WebAssembly. JavaScript is the layer that talks to the browser and to the libraries.
+
 - `main.blood`: the whole match as one flat array of numbers, advanced 60 times a second. The same inputs always give the same result.
-- `net.js`: the host decides which inputs each tick used and sends only those. Every browser runs the same simulation and predicts its own player ahead. Browsers find each other with [Trystero](https://github.com/dmotz/trystero).
-- `template.html`: rendering, sound, menus and controls.
+- `net.blood`: the host decides which inputs each tick used and sends only those. Every browser runs the same simulation and predicts its own player ahead.
+- `hud.blood`: controls, menus and on-screen information.
+- `world.blood`: terrain, forest placement, weather, particles and sound samples.
+- `anim.blood`, `glove.blood`: soldier, weapon and camera movement, and the glove shape.
+- `template.html`, `net.js`: three.js, shaders, audio, page elements, input events and [Trystero](https://github.com/dmotz/trystero), which lets browsers find each other.
 
 ## Build
 
-Needs Blood 0.0.28, Node 20 or newer and `wasm-ld` (set `BLOOD_WASM_LD` if it is not on your path).
+Needs Blood 0.0.28, `wasm-ld` (set `BLOOD_WASM_LD` if it is not on your path), and Node only for the local preview.
 
 ```sh
 blood build . --target wasm32-unknown-unknown --emit cdylib -o shooter.wasm
-node build.mjs     # writes index.html
-node check.mjs     # bot matches, replay and network checks
-node serve.mjs     # http://127.0.0.1:8765
+blood run tools/build.blood   # writes index.html
+blood run tools/check.blood   # bot matches, replay, network and logic tests
+node serve.mjs                # http://127.0.0.1:8765
 ```
+
+Use `tools/check.blood` rather than `blood test`: the WebAssembly link flag in `package.blood` does not work for native tests.
 
 `index.html` is committed so GitHub Pages can serve the repository root as it is.
 

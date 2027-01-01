@@ -1,0 +1,545 @@
+namespace shooter
+
+// Player input, menus and HUD decisions. JavaScript reads devices and writes the DOM; what they mean is here.
+// f64 buffers keep the numbers exactly as JavaScript would compute them.
+
+fn bit(mask: u32, i: u32) -> bool {
+    (mask >> i) & 1 == 1
+}
+
+fn held(mask: u32, i: u32) -> f64 {
+    if bit(mask, i) { 1.0 } else { 0.0 }
+}
+
+fn deadzone(v: f64) -> f64 {
+    if std.f64.abs(v) > 0.15 { v } else { 0.0 }
+}
+
+fn pitch_limit(v: f64) -> f64 {
+    std.f64.max(-1.4, std.f64.min(1.4, v))
+}
+
+/// Keyboard and gamepad to one soldier's 12 inputs.
+/// raw: 0-3 pad axes, 4 pad buttons held, 5 keys held (order of KEYS in template.html), 6 firing,
+///   7 clicked, 8 aiming, 9 yaw, 10 pitch, 11 recoil, 12 live (playing and not paused), 13 zoomed
+/// out: 0-11 inputs, 12 yaw, 13 pitch, 14 zoomed, 15 recoil after this tick
+@export("hud_input")
+pub fn hud_input(raw: [f64], mut out: [f64]) {
+    for i in 0..12 {
+        out[i] = 0.0
+    }
+    let yaw: f64 = raw[9]
+    let pitch: f64 = raw[10]
+    let zoomed: bool = raw[13] > 0.5
+    if raw[12] > 0.5 {
+        let pad: u32 = raw[4].to_u32()
+        let keys: u32 = raw[5].to_u32()
+        zoomed = raw[8] > 0.5 || bit(pad, 6)
+        let turn: f64 = if zoomed { 0.4 } else { 1.0 }
+        // Keys: 0 D, 1 A, 2 W, 3 S, 4 right, 5 left, 6 up, 7 down, 8 Enter, 9 R, 10 Shift, 11 Space, 12 C, 13 Q, 14 G
+        yaw -= (deadzone(raw[2]) * 0.045 + (held(keys, 4) - held(keys, 5)) * 0.035) * turn
+        pitch = pitch_limit(pitch - (deadzone(raw[3]) * 0.03 - (held(keys, 6) - held(keys, 7)) * 0.02) * turn)
+        out[0] = held(keys, 0) - held(keys, 1) + deadzone(raw[0])
+        out[1] = held(keys, 2) - held(keys, 3) - deadzone(raw[1])
+        out[4] = if raw[6] > 0.5 || raw[7] > 0.5 || bit(keys, 8) || bit(pad, 7) { 1.0 } else { 0.0 }
+        out[5] = if bit(keys, 9) || bit(pad, 2) { 1.0 } else { 0.0 }
+        out[6] = if bit(keys, 10) || bit(pad, 10) { 1.0 } else { 0.0 }
+        out[7] = if bit(keys, 11) || bit(pad, 0) { 1.0 } else { 0.0 }
+        out[8] = if bit(keys, 12) || bit(pad, 1) { 1.0 } else { 0.0 }
+        out[9] = if bit(keys, 13) || bit(pad, 3) { 1.0 } else { 0.0 }
+        out[10] = if bit(keys, 14) || bit(pad, 5) { 1.0 } else { 0.0 }
+        out[11] = if zoomed { 1.0 } else { 0.0 }
+        out[3] = pitch + raw[11]
+    } else {
+        out[3] = pitch
+    }
+    out[2] = yaw
+    out[12] = yaw
+    out[13] = pitch
+    out[14] = if zoomed { 1.0 } else { 0.0 }
+    out[15] = raw[11] * 0.86
+}
+
+/// Mouse look. io: 0 yaw, 1 pitch.
+@export("hud_look")
+pub fn hud_look(mut io: [f64], mx: f64, my: f64, aiming: u32) {
+    let k: f64 = if aiming == 1 { 0.0009 } else { 0.0022 }
+    io[0] -= mx * k
+    io[1] = pitch_limit(io[1] - my * k)
+}
+
+/// Gamepad menus: d-pad moves, A presses, the menu button pauses. `down` and `was` are button bits,
+/// `at` the focused item and `main` the item A picks when none is focused (-1 for neither).
+/// out: 0 toggle pause, 1 item to focus, 2 item to click (-1 for none).
+@export("hud_pad")
+pub fn hud_pad(down: u32, was: u32, playing: u32, paused: u32, count: u32, at: i32, main: i32, mut out: [f64]) {
+    out[0] = 0.0
+    out[1] = -1.0
+    out[2] = -1.0
+    let hit: u32 = down & (was ^ 0xffffffff)
+    if bit(hit, 9) && playing == 1 {
+        out[0] = 1.0
+    } else if (playing == 0 || paused == 1) && count > 0 {
+        let n: i32 = count.to_i32()
+        let step: i32 = if bit(hit, 15) || bit(hit, 13) { 1 } else if bit(hit, 14) || bit(hit, 12) { -1 } else { 0 }
+        if step != 0 {
+            out[1] = if at < 0 { 0.0 } else { ((at + step + n) % n).to_f64() }
+        }
+        if bit(hit, 0) {
+            out[2] = if at >= 0 { at.to_f64() } else if main >= 0 { main.to_f64() } else { 0.0 }
+        }
+    }
+}
+
+// Menu flags: 1 playing, 2 paused, 4 has a room code, 8 hosting.
+
+/// Which parts of the menu show: 1 menu, 2 paused buttons, 4 home, 8 lobby, 16 rules, 32 start, 64 switch team.
+@export("hud_menu_shown")
+pub fn hud_menu_shown(flags: u32, mode: u32) -> u32 {
+    let playing: bool = bit(flags, 0)
+    let paused: bool = bit(flags, 1)
+    let code: bool = bit(flags, 2)
+    let hosting: bool = bit(flags, 3)
+    let shown: u32 = 0
+    if !playing || paused {
+        shown += 1
+    }
+    if playing {
+        shown += 2
+    }
+    if !playing && !code {
+        shown += 4
+    }
+    if !playing && code {
+        shown += 8
+    }
+    if !playing && (!code || hosting) {
+        shown += 16
+    }
+    if hosting {
+        shown += 32
+    }
+    if mode < 2 {
+        shown += 64
+    }
+    shown
+}
+
+fn put(b: std.bytes.Bytes, mut text: [u8]) -> u32 {
+    let n: u64 = std.num.min(b.len(), text.len())
+    for i in 0..n {
+        text[i] = b.byte(i)
+    }
+    n.to_u32()
+}
+
+/// Labels of the mode, size and time buttons and the status line, separated by byte 31.
+@export("hud_menu_text")
+pub fn hud_menu_text(flags: u32, mode: u32, size: u32, time: u32, mut text: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Mode: ")
+    b.push_str(if mode == 0 { "Team Deathmatch" } else if mode == 1 { "Moving Zone" } else if mode == 2 { "Battle Royale" } else { "Free For All" })
+    b.push_byte(31)
+    if mode < 2 {
+        b.push_str("Teams: ")
+        b.push_u64(size.to_u64())
+        b.push_str(" v ")
+        b.push_u64(size.to_u64())
+    } else {
+        b.push_str("Soldiers: ")
+        b.push_u64(size.to_u64() * 2)
+    }
+    b.push_byte(31)
+    if mode == 2 {
+        b.push_str("Last one standing")
+    } else if time == 0 {
+        b.push_str("Time: endless")
+    } else {
+        b.push_str("Time: ")
+        b.push_u64(time.to_u64())
+        b.push_str(" min")
+    }
+    b.push_byte(31)
+    if bit(flags, 0) {
+        b.push_str("Paused")
+    } else if !bit(flags, 2) {
+        b.push_str("Pick a mode")
+    } else if bit(flags, 3) {
+        b.push_str("Share the code or the link, then start")
+    } else {
+        b.push_str("Waiting for the host")
+    }
+    put(b, mut text)
+}
+
+/// The next choice of a rules button: 0 mode (0..3), 1 team size (2..6), 2 minutes (4, 8, 12, endless).
+@export("hud_next")
+pub fn hud_next(which: u32, value: u32) -> u32 {
+    if which == 0 {
+        (value + 1) % 4
+    } else if which == 1 {
+        if value >= 6 { 2 } else { value + 1 }
+    } else {
+        if value == 0 { 4 } else if value >= 12 { 0 } else { value + 4 }
+    }
+}
+
+/// Smooths the frame rate and says when Auto graphics should step down.
+/// io: 0 frames per second, 1 seconds spent too slow. `watching` is set while Auto is on and visible in a match.
+// shortcut: only steps down; a reload or the menu button brings the quality back.
+@export("hud_fps")
+pub fn hud_fps(mut io: [f64], dt: f64, watching: u32, level: u32) -> u32 {
+    io[0] += (1.0 / std.f64.max(dt, 0.001) - io[0]) * 0.02
+    io[1] = if watching == 1 && io[0] < 45.0 { io[1] + dt } else { 0.0 }
+    if io[1] > 4.0 && level < 2 {
+        io[1] = 0.0
+        io[0] = 60.0
+        return 1
+    }
+    0
+}
+
+// HUD memory (f64): 0-11 deaths seen per soldier, 12 streak, 13 praise (0 none), 14 praise time,
+//   15 kill feed length, then 5 entries of killer, victim, time (names: 0 You, n Player n, -1 nobody)
+const FEED: u64 = 16
+const FEED_MAX: u64 = 5
+
+/// Forget the last match's kill feed and streak.
+@export("hud_enter")
+pub fn hud_enter(s: [f32], mut mem: [f64]) {
+    for i in 0..UNITS {
+        mem[i] = s[U0 + i * US + 21].to_f64()
+    }
+    mem[12] = 0.0
+    mem[13] = 0.0
+    mem[15] = 0.0
+}
+
+fn drop_oldest(mut mem: [f64]) {
+    for k in FEED..FEED + (FEED_MAX - 1) * 3 {
+        mem[k] = mem[k + 3]
+    }
+    mem[15] -= 1.0
+}
+
+fn name_code(i: u64, my: u64, demo: bool) -> f64 {
+    if i == my && !demo { 0.0 } else { (i + 1).to_f64() }
+}
+
+fn push_name(mut b: std.bytes.Bytes, code: f64) {
+    if code == 0.0 {
+        b.push_str("You")
+    } else {
+        b.push_str("Player ")
+        b.push_u64(code.to_u64())
+    }
+}
+
+// The name in capitals, as the score line and the winner banner shout it.
+fn push_who(mut b: std.bytes.Bytes, i: u64, my: u64, demo: bool) {
+    if i == my && !demo {
+        b.push_str("YOU")
+    } else {
+        b.push_str("PLAYER ")
+        b.push_u64(i + 1)
+    }
+}
+
+// Kill feed and streaks are read from the match state: a death count that went up is a kill.
+priv fn track_kills(s: [f32], mut mem: [f64], my: u64, demo: bool, playing: bool, now: f64) {
+    let t: f64 = s[0].to_f64()
+    let size: u64 = s[19].to_u64()
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        let deaths: f64 = s[u + 21].to_f64()
+        let was: f64 = mem[i]
+        mem[i] = deaths
+        if !playing || deaths <= was || i % 6 >= size {
+            continue
+        }
+        let by: u64 = UNITS
+        for k in 0..UNITS {
+            if k != i && s[U0 + k * US + 30] == -s[u + 31] {
+                by = k
+            }
+        }
+        // The zone got them.
+        if t - s[u + 31].to_f64() > 90.0 {
+            by = UNITS
+        }
+        if mem[15] >= FEED_MAX.to_f64() {
+            drop_oldest(mut mem)
+        }
+        let at: u64 = FEED + mem[15].to_u64() * 3
+        mem[at] = if by == UNITS { -1.0 } else { name_code(by, my, demo) }
+        mem[at + 1] = name_code(i, my, demo)
+        mem[at + 2] = now
+        mem[15] += 1.0
+        if i == my {
+            mem[12] = 0.0
+        } else if by == my && !demo {
+            mem[12] += 1.0
+            mem[13] = std.f64.min(mem[12], 5.0)
+            mem[14] = now
+        }
+    }
+    loop {
+        if mem[15] <= 0.0 || now - mem[FEED + 2] <= 5000.0 {
+            break
+        }
+        drop_oldest(mut mem)
+    }
+}
+
+fn best_killer(s: [f32]) -> u64 {
+    let size: u64 = s[19].to_u64()
+    let best: u64 = 0
+    for i in 1..UNITS {
+        if i % 6 < size && s[U0 + i * US + 20] > s[U0 + best * US + 20] {
+            best = i
+        }
+    }
+    best
+}
+
+fn push_score(mut b: std.bytes.Bytes, s: [f32], my: u64, demo: bool, fps: f64) {
+    let mode: f32 = s[15]
+    let left: u64 = std.f64.max(0.0, std.f64.ceil((s[2].to_f64() - s[0].to_f64()) / 60.0)).to_u64()
+    let mine: u64 = s[U0 + my * US + 20].to_u64()
+    if mode == 2.0 {
+        b.push_u64(s[21].to_u64())
+        b.push_str(" LEFT   \u{b7}   KILLS ")
+        b.push_u64(mine)
+    } else {
+        if mode == 3.0 {
+            b.push_str("KILLS ")
+            b.push_u64(mine)
+        } else {
+            b.push_str("BLUE ")
+            b.push_u64(s[3].to_u64())
+        }
+        b.push_str("   ")
+        if s[2] != 0.0 {
+            b.push_u64(left / 60)
+            b.push_str(if left % 60 < 10 { ":0" } else { ":" })
+            b.push_u64(left % 60)
+        } else {
+            b.push_str("ENDLESS")
+        }
+        if mode == 3.0 {
+            let best: u64 = best_killer(s)
+            b.push_str("   LEADER ")
+            push_who(mut b, best, my, demo)
+            b.push_str(" ")
+            b.push_u64(s[U0 + best * US + 20].to_u64())
+        } else {
+            b.push_str("   RED ")
+            b.push_u64(s[4].to_u64())
+        }
+    }
+    b.push_str("   \u{b7}   ")
+    b.push_u64(std.f64.floor(fps + 0.5).to_u64())
+    b.push_str(" fps")
+    if s[11] > 0.3 {
+        b.push_str("   \u{b7}   STORM")
+    }
+}
+
+// flags: 1 demo, 2 playing, 4 paused, 8 mouse captured, 16 a gamepad is connected, 32 scores key held
+fn push_banner(mut b: std.bytes.Bytes, s: [f32], mem: [f64], my: u64, flags: u32, now: f64) {
+    let demo: bool = bit(flags, 0)
+    let playing: bool = bit(flags, 1)
+    let mine: bool = playing && !demo
+    let u: u64 = U0 + my * US
+    let mode: f32 = s[15]
+    let t: f64 = s[0].to_f64()
+    let alive: bool = s[u + 5] > 0.0
+    if playing && s[6] > 0.0 {
+        if mode == 2.0 && s[22] < 0.0 {
+            b.push_str("DRAW")
+        } else if mode >= 2.0 {
+            let winner: u64 = if mode == 2.0 { s[22].to_u64() } else { best_killer(s) }
+            push_who(mut b, winner, my, demo)
+            b.push_str(if winner == my && !demo { " WIN" } else { " WINS" })
+        } else {
+            b.push_str(if s[3] > s[4] { "BLUE WINS" } else if s[4] > s[3] { "RED WINS" } else { "DRAW" })
+        }
+    } else if mine && !alive {
+        if mode == 2.0 {
+            b.push_str("YOU ARE OUT")
+        } else {
+            b.push_str("BACK IN ")
+            b.push_u64(std.f64.ceil(std.f64.max(0.0, s[u + 12].to_f64()) / 60.0).to_u64())
+        }
+    } else if mine && !bit(flags, 2) && !bit(flags, 3) && !bit(flags, 4) {
+        b.push_str("CLICK TO AIM")
+    } else if mine && mem[13] > 0.0 && now - mem[14] < 1600.0 {
+        let praise: u64 = mem[13].to_u64()
+        b.push_str(if praise == 1 { "GOT ONE" } else if praise == 2 { "DOUBLE" } else if praise == 3 { "TRIPLE" } else if praise == 4 { "ON A RAMPAGE" } else { "UNSTOPPABLE" })
+    } else if mine && mode == 2.0 && t < 1200.0 {
+        b.push_str("CIRCLE CLOSES IN ")
+        b.push_u64(std.f64.ceil((1200.0 - t) / 60.0).to_u64())
+    }
+}
+
+fn ranks_above(s: [f32], a: u64, c: u64) -> bool {
+    let u: u64 = U0 + a * US
+    let v: u64 = U0 + c * US
+    s[u + 20] > s[v + 20] || s[u + 20] == s[v + 20] && s[u + 21] < s[v + 21]
+}
+
+// Scoreboard: one line per row, cells split by tabs, most kills first then fewest deaths.
+// Returns the row that is you (the header is row 0), or -1.
+fn push_board(mut b: std.bytes.Bytes, s: [f32], my: u64, demo: bool) -> f64 {
+    let size: u64 = s[19].to_u64()
+    let rows: Vec<u64> = []
+    for i in 0..UNITS {
+        if i % 6 >= size {
+            continue
+        }
+        rows.push(i)
+        loop (k: u64 = rows.len() - 1) {
+            if k == 0 || !ranks_above(s, rows[k], rows[k - 1]) {
+                break
+            }
+            let above: u64 = rows[k - 1]
+            rows[k - 1] = rows[k]
+            rows[k] = above
+            continue(k - 1)
+        }
+    }
+    b.push_str("Soldier\tKills\tDeaths")
+    let me: f64 = -1.0
+    for row in 0..rows.len() {
+        let i: u64 = rows[row]
+        if i == my && !demo {
+            me = (row + 1).to_f64()
+        }
+        b.push_str("\n")
+        push_name(mut b, name_code(i, my, demo))
+        if s[15] < 2.0 {
+            b.push_str(if i < 6 { " (blue)" } else { " (red)" })
+        }
+        b.push_str("\t")
+        b.push_u64(s[U0 + i * US + 20].to_u64())
+        b.push_str("\t")
+        b.push_u64(s[U0 + i * US + 21].to_u64())
+    }
+    me
+}
+
+// Minimap marks, in pixels from the centre before turning with your view: x, y, radius, colour
+// (0 zone, 1 safe circle outline, 2 friend, 3 enemy). Returns how many.
+fn map_marks(s: [f32], my: u64, mut out: [f64]) -> u64 {
+    let me: u64 = U0 + my * US
+    let mx: f64 = s[me].to_f64()
+    let mz: f64 = s[me + 2].to_f64()
+    let mode: f32 = s[15]
+    let size: u64 = s[19].to_u64()
+    let t: f64 = s[0].to_f64()
+    let n: u64 = 0
+    if mode == 1.0 || mode == 2.0 {
+        out[9] = (s[12].to_f64() - mx) * 1.5
+        out[10] = (s[13].to_f64() - mz) * 1.5
+        out[11] = if mode == 1.0 { 8.0 } else { s[20].to_f64() * 1.5 }
+        out[12] = if mode == 1.0 { 0.0 } else { 1.0 }
+        n = 1
+    }
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        if i == my || i % 6 >= size || s[u + 5] <= 0.0 {
+            continue
+        }
+        let friend: bool = mode < 2.0 && s[u + 6] == s[me + 6]
+        // Enemies show only for a moment after they fire.
+        let shot: f64 = s[u + 13].to_f64()
+        if !friend && !(t - shot < 90.0 && t >= shot) {
+            continue
+        }
+        let at: u64 = 9 + n * 4
+        out[at] = (s[u].to_f64() - mx) * 1.5
+        out[at + 1] = (s[u + 2].to_f64() - mz) * 1.5
+        out[at + 2] = 4.0
+        out[at + 3] = if friend { 2.0 } else { 3.0 }
+        n += 1
+    }
+    n
+}
+
+/// Everything the HUD shows this frame.
+/// args: 0 your soldier, 1 flags (see push_banner), 2 yaw, 3 fps, 4 zoomed, 5 clock in ms
+/// out: 0 hit marker opacity, 1 it was a kill, 2 hurt flash opacity, 3 crosshair opacity,
+///   4 damage arrow opacity, 5 its angle, 6 scoreboard shown, 7 your scoreboard row, 8 map marks, then the marks
+/// text: score line, banner, health, ammo, kill feed, scoreboard, separated by byte 31; returns its length.
+@export("hud_frame")
+pub fn hud_frame(s: [f32], args: [f64], mut mem: [f64], mut out: [f64], mut text: [u8]) -> u32 {
+    let my: u64 = args[0].to_u64()
+    let flags: u32 = args[1].to_u32()
+    let now: f64 = args[5]
+    let demo: bool = bit(flags, 0)
+    let playing: bool = bit(flags, 1)
+    let mine: bool = playing && !demo
+    let me: u64 = U0 + my * US
+    let t: f64 = s[0].to_f64()
+    let weapon: f32 = s[me + 7]
+    let zoomed: bool = args[4] > 0.5
+
+    let struck: f64 = std.f64.abs(s[me + 30].to_f64())
+    out[0] = if mine && struck > 0.0 && t - struck < 14.0 && t >= struck { 1.0 } else { 0.0 }
+    out[1] = if s[me + 30] < 0.0 { 1.0 } else { 0.0 }
+    let hit_at: f64 = s[me + 31].to_f64()
+    let since: f64 = t - hit_at
+    out[2] = if mine && hit_at > 0.0 && since >= 0.0 { std.f64.max(0.0, 1.0 - since / 40.0) } else { 0.0 }
+    out[3] = if zoomed && weapon == 0.0 { 1.0 } else if zoomed { 0.4 } else { 1.0 }
+    out[4] = if mine && hit_at > 0.0 && since >= 0.0 && since < 60.0 { 1.0 - since / 60.0 } else { 0.0 }
+    // Screen angle of whoever hit you, relative to where you look.
+    out[5] = args[2] - std.f64.atan2(-(s[me + 25].to_f64() - s[me].to_f64()), -(s[me + 26].to_f64() - s[me + 2].to_f64()))
+    let board: bool = playing && !bit(flags, 2) && (s[6] > 0.0 || bit(flags, 5))
+    out[6] = if board { 1.0 } else { 0.0 }
+    out[7] = -1.0
+    out[8] = if mine { map_marks(s, my, mut out).to_f64() } else { 0.0 }
+
+    let b = std.bytes.Bytes.new()
+    if playing {
+        push_score(mut b, s, my, demo, args[3])
+    }
+    b.push_byte(31)
+    // Before the feed update, so praise for a kill appears on the next frame.
+    push_banner(mut b, s, mem, my, flags, now)
+    track_kills(s, mut mem, my, demo, playing, now)
+    b.push_byte(31)
+    b.push_str("+ ")
+    b.push_u64(std.f64.ceil(s[me + 5].to_f64()).to_u64())
+    b.push_byte(31)
+    if s[me + 11] > 0.0 {
+        b.push_str("RELOADING")
+    } else {
+        b.push_str(if weapon != 0.0 { "PISTOL " } else { "RIFLE " })
+        b.push_u64(s[me + (if weapon != 0.0 { 9 } else { 8 })].to_u64())
+        b.push_str(if weapon != 0.0 { " / 12" } else { " / 5" })
+    }
+    b.push_str("  \u{b7}  G ")
+    b.push_u64(s[me + 24].to_u64())
+    b.push_byte(31)
+    if playing {
+        for k in 0..mem[15].to_u64() {
+            let at: u64 = FEED + k * 3
+            if k > 0 {
+                b.push_str("\n")
+            }
+            if mem[at] < 0.0 {
+                push_name(mut b, mem[at + 1])
+                b.push_str(" went down")
+            } else {
+                push_name(mut b, mem[at])
+                b.push_str("  \u{25b8}  ")
+                push_name(mut b, mem[at + 1])
+            }
+        }
+    }
+    b.push_byte(31)
+    if board {
+        out[7] = push_board(mut b, s, my, demo)
+    }
+    put(b, mut text)
+}

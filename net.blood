@@ -1,0 +1,416 @@
+namespace shooter
+
+// Online play: the host decides which inputs every tick used; every browser runs the same
+// deterministic step. Guests replay their not-yet-confirmed inputs on top (prediction).
+// Nothing here talks to the network: JavaScript carries the messages written into `out`.
+// Messages: input [1, seq, 12 inputs]; tick [2, tick, humans, count, count x (slot, ack, 12 inputs)];
+// snapshot [3, tick, your slot, humans, state].
+
+const W: u64 = 12
+const SLOTS: u64 = 12
+const HELD: u64 = 144
+const INPUT_LEN: u64 = 14
+const TICK_LEN: u64 = 172
+const EXACT: f32 = 16777216.0
+
+// Host buffer: 0 host slot, 1 tick, 4..148 inputs, then per slot: present, ack, stale, queued, 6 x (seq, inputs).
+const H_IN: u64 = 4
+const H_PEERS: u64 = 148
+const PEER: u64 = 82
+const QUEUE: u64 = 6
+const ENTRY: u64 = 13
+const HOST_LEN: u32 = 1132
+
+// Guest buffer: 0 my slot, 1 has snapshot, 2 tick, 3 seq, 4 acknowledged seq, 5 humans, 6 first predicted seq,
+// then the confirmed state, held inputs, unacknowledged inputs and the ticks that arrived ahead of time.
+const G_STATE: u64 = 16
+// shortcut: at most one second of prediction; past that the connection is too slow to hide.
+const PENDING: u64 = 60
+// shortcut: a snapshot more than a minute late would have its first ticks overwritten.
+const RING: u64 = 3600
+
+fn small(v: f32, below: u64) -> bool {
+    v >= 0.0 && v < below.to_f32() && v == std.f32.floor(v)
+}
+
+@export("net_host_len")
+pub fn net_host_len() -> u32 {
+    HOST_LEN
+}
+
+@export("net_guest_len")
+pub fn net_guest_len(state_len: u32) -> u32 {
+    (G_STATE + state_len.to_u64() + HELD + PENDING * INPUT_LEN + RING * TICK_LEN).to_u32()
+}
+
+fn humans_mask(h: [f32]) -> u32 {
+    let mask: u32 = 1 << h[0].to_u32()
+    for slot in 0..SLOTS {
+        if h[H_PEERS + slot * PEER] == 1.0 {
+            mask = mask | (1 << slot.to_u32())
+        }
+    }
+    mask
+}
+
+/// tick: where to carry on from, when a guest takes over from a host that left.
+@export("net_host_start")
+pub fn net_host_start(mut h: [f32], tick: f32) {
+    for i in 0..h.len() {
+        h[i] = 0.0
+    }
+    h[1] = tick
+}
+
+@export("net_host_seat")
+pub fn net_host_seat(mut h: [f32], slot: u32) {
+    let old: u64 = H_IN + h[0].to_u64() * W
+    for k in 0..W {
+        h[old + k] = 0.0
+    }
+    h[0] = slot.to_f32()
+}
+
+/// A player arrives in `slot`: writes the snapshot to send them and returns its length.
+@export("net_host_join")
+pub fn net_host_join(mut h: [f32], s: [f32], slot: u32, mut out: [f32]) -> u32 {
+    let p: u64 = H_PEERS + slot.to_u64() * PEER
+    for k in 0..PEER {
+        h[p + k] = 0.0
+    }
+    h[p] = 1.0
+    for k in 0..W {
+        h[H_IN + slot.to_u64() * W + k] = 0.0
+    }
+    out[0] = 3.0
+    out[1] = h[1]
+    out[2] = slot.to_f32()
+    out[3] = humans_mask(h).to_f32()
+    for i in 0..s.len() {
+        out[4 + i] = s[i]
+    }
+    (4 + s.len()).to_u32()
+}
+
+@export("net_host_leave")
+pub fn net_host_leave(mut h: [f32], slot: u32) {
+    h[H_PEERS + slot.to_u64() * PEER] = 0.0
+}
+
+@export("net_host_receive")
+pub fn net_host_receive(mut h: [f32], slot: u32, m: [f32]) {
+    // Data from another machine: anything malformed or non-finite would poison the simulation.
+    if slot.to_u64() >= SLOTS || m.len() != INPUT_LEN || m[0] != 1.0 {
+        return
+    }
+    for i in 0..m.len() {
+        if !std.f32.is_finite(m[i]) {
+            return
+        }
+    }
+    let p: u64 = H_PEERS + slot.to_u64() * PEER
+    if h[p] != 1.0 {
+        return
+    }
+    let queued: u64 = h[p + 3].to_u64()
+    let q: u64 = p + 4
+    if queued == QUEUE {
+        // Drop a backlog, but keep any button that was pressed in it.
+        for i in 4..W {
+            h[q + ENTRY + 1 + i] = std.num.max(h[q + ENTRY + 1 + i], h[q + 1 + i])
+        }
+        for k in 0..(QUEUE - 1) * ENTRY {
+            h[q + k] = h[q + ENTRY + k]
+        }
+        queued -= 1
+    }
+    for k in 0..ENTRY {
+        h[q + queued * ENTRY + k] = m[1 + k]
+    }
+    h[p + 3] = (queued + 1).to_f32()
+}
+
+/// One host tick: applies everyone's inputs, steps the match and writes the message for all guests.
+@export("net_host_step")
+pub fn net_host_step(mut h: [f32], mut s: [f32], own: [f32], mut out: [f32]) -> u32 {
+    for slot in 0..SLOTS {
+        let p: u64 = H_PEERS + slot * PEER
+        if h[p] != 1.0 {
+            continue
+        }
+        let at: u64 = H_IN + slot * W
+        let q: u64 = p + 4
+        if h[p + 3] > 0.0 {
+            for k in 0..W {
+                h[at + k] = h[q + 1 + k]
+            }
+            h[p + 1] = h[q]
+            h[p + 2] = 0.0
+            for k in 0..(QUEUE - 1) * ENTRY {
+                h[q + k] = h[q + ENTRY + k]
+            }
+            h[p + 3] -= 1.0
+        } else {
+            h[p + 2] += 1.0
+            if h[p + 2] > 30.0 {
+                // Gone quiet: stop moving and pressing, but keep facing the same way.
+                for k in 0..W {
+                    if k != 2 && k != 3 {
+                        h[at + k] = 0.0
+                    }
+                }
+            }
+        }
+    }
+    let host: u64 = h[0].to_u64()
+    for k in 0..W {
+        h[H_IN + host * W + k] = own[k]
+    }
+    let humans: u32 = humans_mask(h)
+    advance(mut s, h[H_IN..H_PEERS], humans)
+    h[1] += 1.0
+    out[0] = 2.0
+    out[1] = h[1]
+    out[2] = humans.to_f32()
+    let count: u64 = 0
+    // The host first (ack 0), then every guest.
+    for n in 0..=SLOTS {
+        let slot: u64 = if n == 0 { host } else { n - 1 }
+        if n > 0 && (slot == host || h[H_PEERS + slot * PEER] != 1.0) {
+            continue
+        }
+        let at: u64 = 4 + count * INPUT_LEN
+        out[at] = slot.to_f32()
+        out[at + 1] = if n == 0 { 0.0 } else { h[H_PEERS + slot * PEER + 1] }
+        for k in 0..W {
+            out[at + 2 + k] = h[H_IN + slot * W + k]
+        }
+        count += 1
+    }
+    out[3] = count.to_f32()
+    (4 + count * INPUT_LEN).to_u32()
+}
+
+@export("net_guest_start")
+pub fn net_guest_start(mut g: [f32]) {
+    for i in 0..g.len() {
+        g[i] = 0.0
+    }
+}
+
+// A new host counts from where we are: anything still queued from the old one would be wrong.
+@export("net_guest_new_host")
+pub fn net_guest_new_host(mut g: [f32]) {
+    let ring: u64 = g.len() - RING * TICK_LEN
+    for i in 0..RING {
+        g[ring + i * TICK_LEN] = 0.0
+    }
+}
+
+/// Takes a message from the host. A snapshot also replaces the match state `s`.
+@export("net_guest_receive")
+pub fn net_guest_receive(mut g: [f32], mut s: [f32], m: [f32]) {
+    if m.len() < 4 || !small(m[1], EXACT.to_u64()) {
+        return
+    }
+    let held: u64 = G_STATE + s.len()
+    if m[0] == 3.0 {
+        if m.len() != 4 + s.len() || !small(m[2], SLOTS) {
+            return
+        }
+        g[0] = m[2]
+        g[1] = 1.0
+        g[2] = m[1]
+        g[5] = m[3]
+        for i in 0..s.len() {
+            g[G_STATE + i] = m[4 + i]
+            s[i] = m[4 + i]
+        }
+        for i in 0..HELD {
+            g[held + i] = 0.0
+        }
+    } else if m[0] == 2.0 {
+        if !small(m[3], SLOTS + 1) || m.len() != 4 + m[3].to_u64() * INPUT_LEN {
+            return
+        }
+        for i in 0..m[3].to_u64() {
+            if !small(m[4 + i * INPUT_LEN], SLOTS) {
+                return
+            }
+        }
+        let at: u64 = g.len() - RING * TICK_LEN + m[1].to_u64() % RING * TICK_LEN
+        for k in 0..m.len() {
+            g[at + k] = m[k]
+        }
+    }
+}
+
+/// One guest tick: writes the input message for the host, then replays confirmed ticks and predicts.
+@export("net_guest_step")
+pub fn net_guest_step(mut g: [f32], mut s: [f32], own: [f32], mut out: [f32]) {
+    g[3] += 1.0
+    let seq: u64 = g[3].to_u64()
+    out[0] = 1.0
+    out[1] = g[3]
+    for k in 0..W {
+        out[2 + k] = own[k]
+    }
+    if g[1] != 1.0 {
+        return
+    }
+    let held: u64 = G_STATE + s.len()
+    let pending: u64 = held + HELD
+    let ring: u64 = pending + PENDING * INPUT_LEN
+    for k in 0..INPUT_LEN {
+        g[pending + seq % PENDING * INPUT_LEN + k] = out[k]
+    }
+    if g[6] == 0.0 {
+        g[6] = g[3]
+    }
+    for i in 0..s.len() {
+        s[i] = g[G_STATE + i]
+    }
+    let mine: f32 = g[0]
+    let ack: f32 = 0.0
+    loop {
+        let next: f32 = g[2] + 1.0
+        let at: u64 = ring + next.to_u64() % RING * TICK_LEN
+        if g[at] != 2.0 || g[at + 1] != next {
+            break
+        }
+        g[at] = 0.0
+        g[2] = next
+        g[5] = g[at + 2]
+        for i in 0..g[at + 3].to_u64() {
+            let e: u64 = at + 4 + i * INPUT_LEN
+            let slot: u64 = g[e].to_u64()
+            for k in 0..W {
+                g[held + slot * W + k] = g[e + 2 + k]
+            }
+            if g[e] == mine {
+                ack = g[e + 1]
+            }
+        }
+        advance(mut s, g[held..pending], g[5].to_u32())
+    }
+    for i in 0..s.len() {
+        g[G_STATE + i] = s[i]
+    }
+    g[4] = std.num.max(g[4], ack)
+    let from: u64 = std.num.max(std.num.max(g[4].to_u64() + 1, g[6].to_u64()), if seq >= PENDING { seq - PENDING + 1 } else { 0 })
+    for q in from..=seq {
+        let p: u64 = pending + q % PENDING * INPUT_LEN
+        for k in 0..W {
+            g[held + mine.to_u64() * W + k] = g[p + 2 + k]
+        }
+        advance(mut s, g[held..pending], g[5].to_u32())
+    }
+}
+
+// ---- The lobby: who sits where, who hosts. Seats 0-5 are blue, 6-11 red.
+
+/// The next free seat, filling the teams evenly; 12 when full. `side`: 0 blue, 1 red, 2 either.
+@export("net_free")
+pub fn net_free(s: [f32], taken: [u8], running: bool, side: u32) -> u32 {
+    let size: u32 = if running { s[19].to_u32() } else { 6 }
+    for i in 0..SLOTS.to_u32() {
+        let seat: u32 = i / 2 + i % 2 * 6
+        if seat % 6 < size && (side == 2 || seat / 6 == side) {
+            let used: bool = false
+            for k in 0..taken.len() {
+                if taken[k].to_u32() == seat {
+                    used = true
+                }
+            }
+            if !used {
+                return seat
+            }
+        }
+    }
+    12
+}
+
+fn push_side(mut text: std.bytes.Bytes, slots: [u8], mine: u32, side: u32) {
+    let any: bool = false
+    for i in 0..slots.len() {
+        let seat: u32 = slots[i].to_u32()
+        if seat / 6 != side {
+            continue
+        }
+        if any {
+            text.push_str(", ")
+        }
+        any = true
+        if seat == mine {
+            text.push_str("You")
+        } else {
+            text.push_str("Player ")
+            text.push_u64((seat + 1).to_u64())
+        }
+    }
+    if !any {
+        text.push_str("bots")
+    }
+}
+
+fn roster(slots: [u8], mine: u32, mode: u32) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    if mode < 2 {
+        text.push_str("Blue: ")
+        push_side(mut text, slots, mine, 0)
+        text.push_str("  \u{b7}  Red: ")
+        push_side(mut text, slots, mine, 1)
+    } else {
+        text.push_u64(slots.len())
+        text.push_str(if slots.len() > 1 { " players" } else { " player" })
+        text.push_str(" in the room, bots fill the rest")
+    }
+    text
+}
+
+@export("net_roster_text")
+pub fn net_roster_text(slots: [u8], mine: u32, mode: u32, mut out: [u8]) -> u32 {
+    let text = roster(slots, mine, mode)
+    let bytes: [u8] = text.view_of()
+    let n: u64 = std.num.min(bytes.len(), out.len())
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+/// Who takes over when the host leaves: the index of the lowest seat (seats.len() if nobody is left).
+@export("net_heir")
+pub fn net_heir(seats: [u8]) -> u32 {
+    let best: u64 = seats.len()
+    for i in 0..seats.len() {
+        if best == seats.len() || seats[i] < seats[best] {
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+// Someone else may only take the host's place once the host has gone quiet.
+@export("net_accepts")
+pub fn net_accepts(has_host: bool, from_host: bool, from_heir: bool, quiet_ms: f64) -> bool {
+    !has_host || from_host || (from_heir && quiet_ms >= 4000.0)
+}
+
+// A closed tab does not always say goodbye: a silent host counts as gone.
+@export("net_silent")
+pub fn net_silent(quiet_ms: f64) -> bool {
+    quiet_ms > 10000.0
+}
+
+// Two browsers can each think they host (a stall, a dropped link). The newer, then bigger, room wins.
+@export("net_outranked")
+pub fn net_outranked(epoch: f64, size: f64, nonce: f64, their_epoch: f64, their_size: f64, their_nonce: f64) -> bool {
+    if epoch != their_epoch {
+        their_epoch > epoch
+    } else if size != their_size {
+        their_size > size
+    } else {
+        their_nonce > nonce
+    }
+}

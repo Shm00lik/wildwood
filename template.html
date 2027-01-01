@@ -68,6 +68,16 @@ const {instance: {exports: w}} = await WebAssembly.instantiate(bytes, {});
 const U0 = 32, US = 32, UNITS = 12, G0 = 416, P0 = 576, T0 = 4076, SIDE = 97, N = T0 + SIDE * SIDE, WATER = -1.1;
 const sp = w.blood_alloc(N * 4, 16) >>> 0, ip = w.blood_alloc(576, 16) >>> 0;
 const state = () => new Float32Array(w.memory.buffer, sp, N);
+// Buffers shared with hud.blood. Views are made afresh because Blood's memory can grow.
+const hudAt = w.blood_alloc(8 * 160 + 4096, 16) >>> 0;
+const hud = (at, n) => new Float64Array(w.memory.buffer, hudAt + at * 8, n);
+const hudRaw = () => hud(0, 14), hudOut = () => hud(16, 64), hudMem = () => hud(80, 31), hudArgs = () => hud(112, 6);
+const hudText = () => new Uint8Array(w.memory.buffer, hudAt + 8 * 160, 4096);
+const words = n => new TextDecoder().decode(hudText().subarray(0, n)).split('\x1f');
+// The order hud.blood reads them in.
+const KEYS = ['KeyD', 'KeyA', 'KeyW', 'KeyS', 'ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Enter', 'KeyR', 'ShiftLeft', 'Space', 'KeyC', 'KeyQ', 'KeyG'];
+const gamepad = () => [...navigator.getGamepads()].find(Boolean);
+const padBits = pad => pad ? pad.buttons.reduce((m, b, i) => m | (b.pressed ? 1 << i : 0), 0) : 0;
 // The room code alone fixes the forest, so it is known before anyone connects.
 const clean = text => (text || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
 const params = new URLSearchParams(location.search), code = clean(params.get('room'));
@@ -75,9 +85,17 @@ let hosting = params.has('host');
 const seed = code ? [...code].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 1000003, 7) : Math.floor(Math.random() * 1e9);
 w.init(sp, N, seed, 0, 0, 4);
 const sim = {state, step: (inputs, humans) => { new Float32Array(w.memory.buffer, ip, 144).set(inputs); w.step(sp, N, ip, 144, humans); }};
-const ground = (x, z) => { const s = state(), gx = Math.min(95.999, Math.max(0, x + 48)), gz = Math.min(95.999, Math.max(0, z + 48));
-  const ix = Math.floor(gx), iz = Math.floor(gz), k = T0 + iz * SIDE + ix, a = gx - ix, b = gz - iz;
-  return (s[k] * (1 - a) + s[k + 1] * a) * (1 - b) + (s[k + SIDE] * (1 - a) + s[k + SIDE + 1] * a) * b; };
+const ground = (x, z) => w.world_ground(sp, N, x, z);
+// Blood does the arithmetic for scenery, effects and sound; these are buffers for it in its memory.
+const mem = (Type, from) => {
+  const n = from.length ?? from, size = n * Type.BYTES_PER_ELEMENT, p = w.blood_alloc(size, 16) >>> 0;
+  const m = {p, n, get a() { return new Type(w.memory.buffer, p, n); }, free: () => w.blood_free(p, size)};
+  if (from.length === undefined) m.a.fill(0); else m.a.set(from);
+  return m;
+};
+const setAlpha = w.world_alpha; // `w` is a width inside the foliage code
+// A random start for things that need not match between players (rain, noise, grain).
+const dice = () => mem(Float64Array, [1 + Math.floor(Math.random() * 2147483646)]);
 
 const cv = $('c');
 const R = new THREE.WebGLRenderer({canvas: cv, powerPreference: 'high-performance'});
@@ -105,26 +123,22 @@ async function spray(id, part, crops, count, fan) {
     const w = Math.round((x1 - x0) * diff.width), h = Math.round((y1 - y0) * diff.height), [c, g] = canvas(w, h), [, m] = canvas(w, h);
     g.drawImage(diff, x0 * diff.width, y0 * diff.height, w, h, 0, 0, w, h); m.drawImage(mask, x0 * mask.width, y0 * mask.height, w, h, 0, 0, w, h);
     const px = g.getImageData(0, 0, w, h), a = m.getImageData(0, 0, w, h).data;
-    for (let i = 0; i < a.length; i += 4) px.data[i + 3] = a[i];
+    const rgba = mem(Uint8Array, px.data), alpha = mem(Uint8Array, a);
+    setAlpha(rgba.p, rgba.n, alpha.p, alpha.n); px.data.set(rgba.a); rgba.free(); alpha.free();
     g.putImageData(px, 0, 0); return c;
   });
   const S = 512, [, g] = canvas(S, S);
-  let r = 11; const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  const rng = mem(Float64Array, [11]), layout = mem(Float64Array, count * 5);
+  w.world_spray_layout(rng.p, rng.n, +fan, layout.p, layout.n);
   for (let i = 0; i < count; i++) {
-    const s = sheets[i % sheets.length], up = i / count, h = S * (fan ? 0.46 : 0.24) * (0.75 + rnd() * 0.5), w = h * s.width / s.height;
-    g.save(); g.translate(S / 2 + (rnd() - 0.5) * S * (fan ? 0.35 : 0.55), S * (1 - up * (fan ? 0.5 : 0.68)));
-    g.rotate((rnd() - 0.5) * (fan ? 2.4 : 2.9)); g.filter = `brightness(${0.75 + rnd() * 0.6})`;
+    const s = sheets[i % sheets.length], [x, y, angle, h, bright] = layout.a.subarray(i * 5, i * 5 + 5), w = h * s.width / s.height;
+    g.save(); g.translate(x, y); g.rotate(angle); g.filter = `brightness(${bright})`;
     g.drawImage(s, -w / 2, -h, w, h); g.restore();
   }
-  const px = g.getImageData(0, 0, S, S).data, sum = [0, 0, 0]; let n = 0;
-  for (let i = 0; i < px.length; i += 4) if (px[i + 3] > 200) { sum[0] += px[i]; sum[1] += px[i + 1]; sum[2] += px[i + 2]; n++; }
-  // Clear pixels take the average colour so distant mipmaps do not turn black at the edges.
-  const out = new Uint8Array(px.length);
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const i = (y * S + x) * 4, o = ((S - 1 - y) * S + x) * 4, clear = px[i + 3] < 24;
-    for (let k = 0; k < 3; k++) out[o + k] = clear ? sum[k] / n : px[i + k];
-    out[o + 3] = px[i + 3];
-  }
+  rng.free(); layout.free();
+  const sheet = mem(Uint8Array, g.getImageData(0, 0, S, S).data), flipped = mem(Uint8Array, sheet.n);
+  w.world_spray_finish(sheet.p, sheet.n, flipped.p, flipped.n);
+  const out = flipped.a.slice(); sheet.free(); flipped.free();
   const tx = new THREE.DataTexture(out, S, S); tx.colorSpace = THREE.SRGBColorSpace; tx.generateMipmaps = true;
   tx.minFilter = THREE.LinearMipmapLinearFilter; tx.magFilter = THREE.LinearFilter; tx.anisotropy = 4; tx.needsUpdate = true;
   return tx;
@@ -155,28 +169,29 @@ function sway(mat, amount, height) {
   return mat;
 }
 
-const dummy = new THREE.Object3D(), nearby = [], leafy = [];
+const nearby = [], leafy = [];
 // Leaf LOD: every other leaf, grown to the same total area, kept in the same buffers after the full set.
 function thin(geo) {
-  const quads = geo.attributes.position.count / 4, keep = [...Array(quads).keys()].filter(q => !(q & 2)), full = geo.index.count;
+  const quads = geo.attributes.position.count / 4, full = geo.index.count; let kept = 0;
   for (const [name, a] of Object.entries(geo.attributes)) {
-    const n = a.itemSize, out = new Float32Array((quads + keep.length) * 4 * n); out.set(a.array);
-    keep.forEach((q, j) => { for (let k = 0; k < n; k++) {
-      const c = (a.array[q * 4 * n + k] + a.array[(q * 4 + 2) * n + k]) / 2;
-      for (let v = 0; v < 4; v++) { const x = a.array[(q * 4 + v) * n + k]; out[((quads + j) * 4 + v) * n + k] = name === 'position' ? c + (x - c) * Math.SQRT2 : x; }
-    } });
-    geo.setAttribute(name, new THREE.BufferAttribute(out, n));
+    const n = a.itemSize, src = mem(Float32Array, a.array), dst = mem(Float32Array, a.array.length * 2);
+    kept = w.world_thin(src.p, src.n, n, +(name === 'position'), dst.p, dst.n);
+    geo.setAttribute(name, new THREE.BufferAttribute(dst.a.slice(0, (quads + kept) * 4 * n), n)); src.free(); dst.free();
   }
-  geo.setIndex([...geo.index.array, ...keep.flatMap((_, j) => [0, 1, 2, 0, 2, 3].map(v => (quads + j) * 4 + v))]);
+  const extra = mem(Uint32Array, kept * 6); w.world_thin_index(quads, extra.p, extra.n);
+  geo.setIndex([...geo.index.array, ...extra.a]); extra.free();
   geo.userData.lod = [full, geo.index.count - full]; geo.setDrawRange(0, full);
 }
 // Instanced in map quadrants so trees behind you are skipped entirely.
 function scatter(geo, mat, spots, shadow = true, size = 32, near = 0) {
-  const cells = new Map();
-  for (const p of spots) { const k = `${Math.floor(p.x / size)},${Math.floor(p.z / size)}`; (cells.get(k) ?? cells.set(k, []).get(k)).push(p); }
-  for (const list of cells.values()) {
-    const m = new THREE.InstancedMesh(geo, mat, list.length);
-    list.forEach((p, i) => { dummy.position.set(p.x, p.y, p.z); dummy.rotation.set(0, p.r, 0); dummy.scale.setScalar(p.s); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix); if (p.c) m.setColorAt(i, p.c); });
+  const at = mem(Float64Array, spots.length * 5), mats = mem(Float32Array, spots.length * 16), order = mem(Uint32Array, spots.length), counts = mem(Uint32Array, spots.length);
+  const a = at.a; spots.forEach((p, i) => a.set([p.x, p.y, p.z, p.r, p.s], i * 5));
+  const cells = w.world_instances(at.p, at.n, size, mats.p, mats.n, order.p, order.n, counts.p, counts.n);
+  for (let cell = 0, start = 0; cell < cells; cell++) {
+    const count = counts.a[cell], list = Array.from(order.a.subarray(start, start + count), i => spots[i]);
+    const m = new THREE.InstancedMesh(geo, mat, count);
+    m.instanceMatrix.array.set(mats.a.subarray(start * 16, (start + count) * 16)); start += count;
+    list.forEach((p, i) => { if (p.c) m.setColorAt(i, p.c); });
     m.castShadow = shadow; m.receiveShadow = true; m.computeBoundingSphere(); scene.add(m);
     // Shadows and distant cells draw the thinned leaves.
     const lod = geo.userData.lod;
@@ -184,6 +199,7 @@ function scatter(geo, mat, spots, shadow = true, size = 32, near = 0) {
     // Detail plants only exist around the camera.
     if (near) nearby.push({m, near, full: list.length});
   }
+  for (const b of [at, mats, order, counts]) b.free();
 }
 
 function grow(preset, seedNo, height, leafScale) {
@@ -217,27 +233,14 @@ async function build() {
     ph('forest_leaves_02', 'diffuse', true, 44).catch(() => ph('forest_leaves_02', 'diff', true, 44)),
     ph('pine_bark', 'diff', true, 1), ph('pine_bark', 'nor_gl', false, 1), ph('bark_brown_02', 'diff', true, 1), ph('bark_brown_02', 'nor_gl', false, 1),
     model('grass_medium_01'), model('grass_medium_02'), model('shrub_sorrel_01'), model('weed_plant_02'), model('nettle_plant')]);
-  const s = state();
-
   // Terrain straight from Blood's heightmap, with distant hills past the play area.
   const terrain = new THREE.PlaneGeometry(192, 192, 192, 192); terrain.rotateX(-Math.PI / 2);
-  const pos = terrain.attributes.position, colors = [], shadeMix = [], tint = new THREE.Color(), trunks = [];
-  for (let i = 0; i < s[5]; i++) { const p = P0 + i * 5; if (s[p + 4] < 3) trunks.push([s[p], s[p + 1]]); }
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i), z = pos.getZ(i), out = Math.max(0, Math.max(Math.abs(x), Math.abs(z)) - 47);
-    const y = ground(x, z) + out * 0.22 + Math.sin(x * 0.11) * Math.sin(z * 0.09) * out * 0.12;
-    pos.setY(i, y);
-    const patch = Math.sin(x * 0.23 + z * 0.11) * Math.sin(z * 0.19 - x * 0.07);
-    tint.setRGB(0.27, 0.42, 0.17).lerp(new THREE.Color(0.48, 0.45, 0.28), patch * 0.5 + 0.5);
-    if (y < WATER + 0.35) tint.setRGB(0.55, 0.5, 0.42);
-    let cover = 0;
-    for (const [tx, tz] of trunks) { const d = (x - tx) ** 2 + (z - tz) ** 2; if (d < 12) cover = Math.max(cover, 1 - d / 12); }
-    if (out > 0) cover = 0.6;
-    tint.multiplyScalar(1 - cover * 0.25);
-    colors.push(tint.r, tint.g, tint.b); shadeMix.push(Math.min(1, cover * 1.5 + Math.max(0, patch) * 0.6));
-  }
-  terrain.setAttribute('litter', new THREE.Float32BufferAttribute(shadeMix, 1));
-  terrain.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3)); terrain.computeVertexNormals();
+  const pos = terrain.attributes.position, verts = mem(Float32Array, pos.array), colors = mem(Float32Array, pos.count * 3), shadeMix = mem(Float32Array, pos.count);
+  w.world_terrain(sp, N, verts.p, verts.n, colors.p, colors.n, shadeMix.p, shadeMix.n);
+  pos.array.set(verts.a);
+  terrain.setAttribute('litter', new THREE.BufferAttribute(shadeMix.a.slice(), 1));
+  terrain.setAttribute('color', new THREE.BufferAttribute(colors.a.slice(), 3)); terrain.computeVertexNormals();
+  for (const b of [verts, colors, shadeMix]) b.free();
   const floor = new THREE.Mesh(terrain, new THREE.MeshStandardMaterial({map, normalMap, roughnessMap: arm, vertexColors: true})); floor.receiveShadow = true; scene.add(floor);
   floor.material.onBeforeCompile = sh => {
     sh.uniforms.litterMap = {value: litter};
@@ -250,16 +253,9 @@ async function build() {
 
   // Trees, rocks, bushes, ferns and stumps exactly where Blood put them.
   const kinds = [[], [], [], [], [], [], []];
-  for (let i = 0; i < s[5]; i++) {
-    const p = P0 + i * 5, x = s[p], z = s[p + 1];
-    kinds[s[p + 4]].push({x, z, y: ground(x, z) - 0.08, r: (x * 13.7 + z * 7.3) % 6.28, radius: s[p + 2], s: 0.85 + Math.abs(Math.sin(x * 3.1 + z)) * 0.35});
-  }
-  // A wall of extra trees beyond the border, for depth.
-  for (let i = 0; i < 260; i++) {
-    const a = i * 2.39996, d = 52 + (i % 37);
-    const x = Math.cos(a) * d * 1.1, z = Math.sin(a) * d * 1.1, out = Math.max(0, Math.max(Math.abs(x), Math.abs(z)) - 47);
-    kinds[i % 3 === 0 ? 1 : 0].push({x, z, y: ground(x, z) + out * 0.22 - 0.4, r: a, s: 1 + (i % 5) * 0.12});
-  }
+  const props = mem(Float64Array, (state()[5] + 260) * 7), planted = w.world_props(sp, N, props.p, props.n);
+  for (let i = 0; i < planted; i++) { const [kind, x, y, z, r, s, radius] = props.a.subarray(i * 7, i * 7 + 7); kinds[kind].push({x, y, z, r, s, radius}); }
+  props.free();
   const foliage = (map, color, amount, height) => sway(new THREE.MeshStandardMaterial({map, color, alphaTest: 0.35, side: THREE.DoubleSide, roughness: 0.8, emissive: color, emissiveMap: map, emissiveIntensity: 0.16}), amount, height);
   const species = [['Pine Medium', 12, fir, '#cfe0b8', pineBark, pineNormal, 1.9], ['Oak Medium', 9, broad, '#d6e6a8', oakBark, oakNormal, 1.35], ['Aspen Medium', 10, broad, '#f0e27a', null, null, 1.3]];
   species.forEach(([preset, height, leafMap, color, barkMap, barkNormal, leafScale], kind) => {
@@ -283,14 +279,10 @@ async function build() {
   parts(stump, 1.3).forEach(([g, m]) => scatter(g, m, kinds[6]));
   parts(ferns, 1.1).forEach(([g, m], v, all) => { m.alphaTest = 0.4; scatter(g, sway(m, 0.06, 0.8), kinds[5].filter((_, i) => i % all.length === v), false); });
 
-  let r = 7;
-  const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
-  const spotsNear = (count, around) => { const out = []; while (out.length < count) {
-    let x = rnd() * 96 - 48, z = rnd() * 96 - 48;
-    if (around) { const [tx, tz] = trunks[Math.floor(rnd() * trunks.length)]; x = tx + (rnd() - 0.5) * 4; z = tz + (rnd() - 0.5) * 4; }
-    const y = ground(x, z); if (y < WATER + 0.25) continue;
-    out.push({x, y: y - 0.03, z, r: rnd() * 6.28, s: 0.7 + rnd() * 0.7, c: new THREE.Color().setHSL(0.17 + rnd() * 0.12, 0.35, 0.68 + rnd() * 0.25)});
-  } return out; };
+  const rng = mem(Float64Array, [7]);
+  const plot = count => mem(Float64Array, count * 8);
+  const spotsIn = buf => { const a = buf.a, out = []; for (let i = 0; i < a.length; i += 8) out.push({x: a[i], y: a[i + 1], z: a[i + 2], r: a[i + 3], s: a[i + 4], c: new THREE.Color(a[i + 5], a[i + 6], a[i + 7])}); buf.free(); return out; };
+  const spotsNear = (count, around) => { const buf = plot(count); w.world_spots(sp, N, rng.p, rng.n, +!!around, buf.p, buf.n); return spotsIn(buf); };
   const big = (list, k) => list.map(p => ({...p, s: p.s * k}));
   const [grassA, grassB, sorrel, weed, nettle] = plants;
   const lay = (root, spots, height, near, amount, most = 3200) => {
@@ -305,14 +297,13 @@ async function build() {
   lay(sorrel, spotsNear(2200, true), 0.2, 22, 0.02);
   lay(weed, big(spotsNear(600, true), 0.75), 0.5, 34, 0.04);
   lay(nettle, spotsNear(350, true), 0.8, 40, 0.05);
-  const blade = [], shade = [], idx = [];
-  for (let b = 0; b < 7; b++) {
-    const a = b * 0.9, cx = Math.cos(a) * 0.08, cz = Math.sin(a * 1.7) * 0.08, lean = Math.cos(a * 2.3) * 0.09, h = 0.1 + (b % 3) * 0.05, n = blade.length / 3;
-    blade.push(cx - 0.007, 0, cz, cx + 0.007, 0, cz, cx + lean, h, cz + lean * 0.6); shade.push(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.2, 1.25, 1); idx.push(n, n + 1, n + 2);
-  }
-  const tuft = new THREE.BufferGeometry(); tuft.setIndex(idx); tuft.setAttribute('position', new THREE.Float32BufferAttribute(blade, 3)); tuft.setAttribute('color', new THREE.Float32BufferAttribute(shade, 3));
-  tuft.setAttribute('normal', new THREE.Float32BufferAttribute(blade.map((_, i) => i % 3 === 1 ? 1 : 0), 3));
-  const fill = spotsNear(22000); for (const p of fill) p.c.setHSL(0.2 + rnd() * 0.07, 0.4, 0.2 + rnd() * 0.12);
+  const blade = mem(Float32Array, 63), shade = mem(Float32Array, 63), up = mem(Float32Array, 63), idx = mem(Uint32Array, 21);
+  w.world_tuft(blade.p, blade.n, shade.p, shade.n, up.p, up.n, idx.p, idx.n);
+  const tuft = new THREE.BufferGeometry(); tuft.setIndex([...idx.a]);
+  for (const [name, b] of [['position', blade], ['color', shade], ['normal', up]]) tuft.setAttribute(name, new THREE.BufferAttribute(b.a.slice(), 3));
+  for (const b of [blade, shade, up, idx]) b.free();
+  const grass = plot(22000); w.world_spots(sp, N, rng.p, rng.n, 0, grass.p, grass.n); w.world_fill_colors(rng.p, rng.n, grass.p, grass.n);
+  const fill = spotsIn(grass); rng.free();
   scatter(tuft, sway(new THREE.MeshStandardMaterial({vertexColors: true, side: THREE.DoubleSide, roughness: 1}), 0.07, 0.2), fill, false, 24, 60);
   return {rifle, pistol, soldierGlb, water};
 }
@@ -361,14 +352,18 @@ function aimBone(bone, child, target) {
 // Two-bone reach: put the hand on the target with the elbow bent towards the pole.
 function reach(upper, lower, hand, target, towards) {
   upper.getWorldPosition(pa); lower.getWorldPosition(pb); hand.getWorldPosition(pc);
-  const a = pa.distanceTo(pb), b = pb.distanceTo(pc);
-  axis.copy(target).sub(pa); const d = Math.min(Math.max(axis.length(), 0.05), a + b - 0.001); axis.normalize();
-  pole.copy(towards).addScaledVector(axis, -towards.dot(axis)).normalize();
-  const along = (a * a + d * d - b * b) / (2 * d), out = Math.sqrt(Math.max(0, a * a - along * along));
-  const elbow = axis.clone().multiplyScalar(along).addScaledVector(pole, out).add(pa);
-  aimBone(upper, lower, elbow); aimBone(lower, hand, target);
+  const r = elbowBuf(); [pa, pb, pc, target, towards].forEach((p, i) => p.toArray(r, i * 3));
+  w.anim_elbow(animPtr + 1728, 18);
+  axis.fromArray(elbowBuf(), 15); // not pa..pc: aimBone reuses them
+  aimBone(upper, lower, axis); aimBone(lower, hand, target);
 }
-const soldiers = [...Array(UNITS)].map(() => {
+// anim.blood decides every pose; these are its caller-owned buffers (soldier poses, weapon, camera, elbow).
+const animPtr = w.blood_alloc(1856, 16) >>> 0;
+const buf = (at, length) => new Float32Array(w.memory.buffer, animPtr + at, length);
+const poseBuf = i => buf(i * 128, 32), viewBuf = () => buf(1536, 32), camBuf = () => buf(1664, 16), elbowBuf = () => buf(1728, 18);
+viewBuf().fill(0)[1] = 1; for (let i = 0; i < UNITS; i++) poseBuf(i).fill(0);
+camBuf().fill(0)[0] = 1.62;
+const soldiers = [...Array(UNITS)].map((_, id) => {
   const root = new THREE.Group(), lean = new THREE.Group(), body = clone(soldierGlb.scene), skins = []; lean.add(body); root.add(lean); scene.add(root);
   body.traverse(o => { if (!o.isMesh) return; o.castShadow = true; o.material = o.material.clone(); o.material.metalness = 0; skins.push(o.material); });
   body.updateMatrixWorld(true);
@@ -381,12 +376,12 @@ const soldiers = [...Array(UNITS)].map(() => {
   const rest = Object.values(bones).map(b => ({b, q: b.quaternion.clone(), p: b.position.clone()}));
   const tag = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.16, 4), new THREE.MeshBasicMaterial({color: '#4aa8ff'})); tag.rotation.x = Math.PI; tag.position.y = 2.15; root.add(tag);
   const held = fit(rifle, 0.95); root.add(held);
-  return {root, lean, body, bones, rest, held, skins, tag, phase: 0, walk: 0, run: 0, crouch: 0, fall: 0, hips: 0, x: 0, z: 0, mx: 0, mz: 0, fired: -1000};
+  return {id, root, lean, body, bones, rest, held, skins, tag, fired: -1000};
 });
 const AXIS_Y = new THREE.Vector3(0, 1, 0), right = new THREE.Vector3(), fwd = new THREE.Vector3(), grip = new THREE.Vector3(), fore = new THREE.Vector3(), elbowOut = new THREE.Vector3(), samplePos = new THREE.Vector3();
-function blend(o, clip, weight) {
+function blend(o, clip, weight, phase) {
   if (weight < 0.01) return;
-  const at = (o.phase % 1) * clip.length;
+  const at = phase * clip.length;
   for (const k of clip.tracks) {
     const bone = o.bones[k.bone]; if (!bone) continue;
     const v = k.at.evaluate(at);
@@ -395,40 +390,29 @@ function blend(o, clip, weight) {
   }
 }
 // What the soldier is doing comes from the match state; the direction from how it actually moved.
-function animate(o, u, s, t, dt) {
-  const alive = s[u + 5] > 0, speed = s[u + 19], yawNow = s[u + 3], stance = s[u + 18], B = o.bones;
-  o.mx += (s[u] - o.x - o.mx) * 0.3; o.mz += (s[u + 2] - o.z - o.mz) * 0.3; o.x = s[u]; o.z = s[u + 2];
-  const ahead = -Math.sin(yawNow) * o.mx - Math.cos(yawNow) * o.mz, side = Math.cos(yawNow) * o.mx - Math.sin(yawNow) * o.mz;
-  const ease = Math.min(1, dt * 9), moving = alive && speed > 0.3 && stance !== 2, fast = THREE.MathUtils.clamp((speed - 2) / 2.5, 0, 1);
-  o.walk += ((moving ? 1 - fast : 0) - o.walk) * ease; o.run += ((moving ? fast : 0) - o.run) * ease;
-  o.crouch += ((alive && stance ? 1 : 0) - o.crouch) * ease; o.fall = alive ? 0 : Math.min(1, o.fall + dt * 2.2);
-  // Feet point where they travel; moving backwards plays the stride in reverse.
-  const back = ahead < -Math.abs(side) * 0.5, heading = moving ? Math.atan2(back ? -side : side, Math.abs(ahead) + 1e-6) : 0;
-  o.hips += (THREE.MathUtils.clamp(heading, -1.1, 1.1) - o.hips) * ease;
-  o.phase = (o.phase + dt * (back ? -1 : 1) * Math.min(2.2, 0.55 + speed * 0.22) + 100) % 1;
+function animate(o, dt) {
+  const B = o.bones;
+  w.anim_soldier(animPtr + o.id * 128, 32, sp, N, o.id, dt);
+  const p = poseBuf(o.id).slice(); // a copy: reach() calls back into wasm
 
   for (const r of o.rest) { r.b.quaternion.copy(r.q); r.b.position.copy(r.p); }
-  blend(o, clips.walk, o.walk); blend(o, clips.run, o.run / Math.max(0.01, 1 - o.walk));
-  // Death: tip over backwards around the feet.
-  const drop = o.fall * o.fall;
-  o.lean.rotation.x = drop * 1.5; o.lean.position.y = drop * 0.16;
+  blend(o, clips.walk, p[4], p[9]); blend(o, clips.run, p[10], p[9]);
+  o.lean.rotation.x = p[11]; o.lean.position.y = p[12];
   o.root.updateMatrixWorld(true);
   right.set(1, 0, 0).applyQuaternion(o.root.quaternion); fwd.set(0, 0, -1).applyQuaternion(o.root.quaternion);
-  turn(B.Hips, AXIS_Y, -o.hips); turn(B.Spine, AXIS_Y, o.hips);
-  const c = o.crouch;
-  if (c > 0.01) {
-    B.Hips.position.y -= 38 * c;
+  turn(B.Hips, AXIS_Y, -p[8]); turn(B.Spine, AXIS_Y, p[8]);
+  if (p[20]) {
+    B.Hips.position.y -= p[14];
     B.Hips.updateWorldMatrix(false, true);
-    turn(B.LeftUpLeg, right, 1.35 * c); turn(B.LeftLeg, right, -1.9 * c); turn(B.RightUpLeg, right, 0.45 * c); turn(B.RightLeg, right, -1.6 * c);
-    turn(B.Spine, right, (stance === 2 ? 0.35 : -0.2) * c);
+    turn(B.LeftUpLeg, right, p[15]); turn(B.LeftLeg, right, p[16]); turn(B.RightUpLeg, right, p[17]); turn(B.RightLeg, right, p[18]);
+    turn(B.Spine, right, p[19]);
   }
-  o.held.visible = alive;
-  if (!alive) { turn(B.LeftArm, fwd, -0.5 * drop); turn(B.RightArm, fwd, 0.5 * drop); return; }
+  o.held.visible = !!p[21];
+  if (!p[21]) { turn(B.LeftArm, fwd, -p[13]); turn(B.RightArm, fwd, p[13]); return; }
   // Rifle at the shoulder, both hands on it.
-  const pitch = THREE.MathUtils.clamp(s[u + 4], -0.9, 0.9), age = t - s[u + 13], kick = s[u + 13] > 0 && age >= 0 && age < 8 ? 1 - age / 8 : 0;
-  turn(B.Spine01, right, pitch * 0.45);
+  turn(B.Spine01, right, p[22]);
   const chest = o.root.worldToLocal(B.neck.getWorldPosition(samplePos));
-  o.held.position.set(chest.x + 0.11, chest.y - 0.11 + Math.sin(pitch) * 0.12, chest.z - 0.27 + kick * 0.05); o.held.rotation.x = pitch;
+  o.held.position.set(chest.x + p[23], chest.y + p[24], chest.z + p[25]); o.held.rotation.x = p[26];
   o.held.updateMatrixWorld(true);
   o.held.localToWorld(grip.set(0.02, -0.06, 0.2)); o.held.localToWorld(fore.set(-0.01, -0.04, -0.14));
   reach(B.RightArm, B.RightForeArm, B.RightHand, grip, elbowOut.copy(right).addScaledVector(AXIS_Y, -0.9));
@@ -452,28 +436,27 @@ function sleeveGeometry(side) {
 const sleeveMat = skin.material.clone(); sleeveMat.metalness = 0; sleeveMat.roughness = 0.95; sleeveMat.color.set(TONES.blue);
 // Leather grain, made once on a canvas.
 const grain = document.createElement('canvas'); grain.width = grain.height = 64;
-const speck = grain.getContext('2d'); for (let i = 0; i < 4096; i++) { speck.fillStyle = `hsl(0 0% ${70 + Math.random() * 30}%)`; speck.fillRect(i % 64, i >> 6, 1, 1); }
+const speck = new ImageData(64, 64), grey = mem(Uint8Array, speck.data.length), seedling = dice();
+w.world_grain(seedling.p, seedling.n, grey.p, grey.n); speck.data.set(grey.a); grain.getContext('2d').putImageData(speck, 0, 0); grey.free(); seedling.free();
 const leatherGrain = new THREE.CanvasTexture(grain); leatherGrain.wrapS = leatherGrain.wrapT = THREE.RepeatWrapping; leatherGrain.repeat.set(2, 2);
 const gloveMat = new THREE.MeshStandardMaterial({vertexColors: true, map: leatherGrain, bumpMap: leatherGrain, bumpScale: 1.5, roughness: 0.72});
 const LEATHER = '#4a4534', PALM = '#2c2a22', STRAP = '#1c1b17', UP = new THREE.Vector3(0, 1, 0);
-// A glove is rounded, tapering chains: [colour, radius at the start, radius at the end, ...joints].
+// A glove is rounded, tapering chains: [colour, radius at the start, radius at the end, ...joints]. glove.blood builds the mesh.
+const GLOVE = 6000, GLOVE_OUT = 2 + GLOVE * 11 + GLOVE * 5;
+const gloveOut = w.blood_alloc(GLOVE_OUT * 4, 16) >>> 0;
 function gloveGeometry(chains) {
-  const parts = [], paint = new THREE.Color();
-  for (const [color, r0, r1, ...joints] of chains) {
-    paint.set(color);
-    const add = g => { g.setAttribute('color', new THREE.Float32BufferAttribute([...Array(g.attributes.position.count)].flatMap(() => paint.toArray()), 3)); parts.push(g); };
-    let last = null, lastR = 0;
-    joints.forEach((p, i) => {
-      // Slightly slimmer than the joints are laid out, with a waist between knuckles so fingers do not read as tubes.
-      const at = new THREE.Vector3(...p), r = (r0 + (r1 - r0) * i / Math.max(1, joints.length - 1)) * (color === PALM ? 0.9 : 1);
-      add(new THREE.SphereGeometry(r, 10, 8).translate(at.x, at.y, at.z));
-      if (last) { const d = at.clone().sub(last), len = d.length(), c = new THREE.CylinderGeometry(r, lastR, len, 10, 4, true), v = c.attributes.position;
-        for (let k = 0; k < v.count; k++) { const waist = 1 - 0.1 * Math.sin((v.getY(k) / len + 0.5) * Math.PI); v.setX(k, v.getX(k) * waist); v.setZ(k, v.getZ(k) * waist); }
-        c.computeVertexNormals(); c.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(UP, d.normalize())); c.translate((at.x + last.x) / 2, (at.y + last.y) / 2, (at.z + last.z) / 2); add(c); }
-      last = at; lastR = r;
-    });
-  }
-  return mergeGeometries(parts);
+  const paint = new THREE.Color();
+  // Fingers are slightly slimmer than the joints are laid out.
+  const data = chains.flatMap(([color, r0, r1, ...joints]) => [...paint.set(color).toArray(), color === PALM ? 0.9 : 1, r0, r1, joints.length, ...joints.flat()]);
+  const bytes = data.length * 4, at = w.blood_alloc(bytes, 16) >>> 0;
+  new Float32Array(w.memory.buffer, at, data.length).set(data);
+  w.anim_glove(at, data.length, gloveOut, GLOVE_OUT);
+  w.blood_free(at, bytes);
+  const out = new Float32Array(w.memory.buffer, gloveOut, GLOVE_OUT), [n, faces] = out, g = new THREE.BufferGeometry();
+  for (const [name, from, size] of [['position', 2, 3], ['normal', 2 + GLOVE * 3, 3], ['uv', 2 + GLOVE * 6, 2], ['color', 2 + GLOVE * 8, 3]])
+    g.setAttribute(name, new THREE.BufferAttribute(out.slice(from, from + n * size), size));
+  g.setIndex(Array.from(out.subarray(2 + GLOVE * 11, 2 + GLOVE * 11 + faces)));
+  return g;
 }
 // A padded guard over each knuckle, where every finger chain starts.
 const knuckles = fingers => fingers.filter(f => f[0] === PALM).map(f => [STRAP, f[1] * 1.18, f[1] * 1.18, f[3]]);
@@ -536,67 +519,27 @@ function slider(gun, names) {
 }
 const bolt = slider(guns[0], /bolt_[ab]$/), slide = slider(guns[1], /slide_a|hammer_a/);
 const muzzles = [new THREE.Vector3(-0.006, 0.046, -0.565), new THREE.Vector3(-0.001, 0.047, -0.118)];
-const smooth = THREE.MathUtils.smoothstep, clamp = THREE.MathUtils.clamp;
-// Hand offsets over a reload: [progress, x, y, z].
-function path(out, p, keys) {
-  let i = 1; while (i < keys.length - 1 && keys[i][0] < p) i++;
-  const a = keys[i - 1], b = keys[i], f = smooth(p, a[0], b[0]);
-  out.set(a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f);
-}
-const RELOAD_RIFLE = [[0, 0, 0, 0], [0.1, 0.012, 0.035, -0.05], [0.2, 0.012, 0.035, 0.022], [0.32, 0.09, -0.17, 0.06], [0.44, -0.004, 0.082, -0.07], [0.51, -0.004, 0.058, -0.072],
-  [0.6, 0.09, -0.17, 0.06], [0.7, -0.004, 0.082, -0.07], [0.77, -0.004, 0.056, -0.072], [0.85, 0.012, 0.035, 0.022], [0.92, 0.012, 0.035, -0.05], [1, 0, 0, 0]];
-const RELOAD_PISTOL = [[0, 0, 0, 0], [0.14, -0.012, -0.06, 0], [0.34, -0.05, -0.28, 0.06], [0.56, 0.028, -0.055, -0.04], [0.66, 0.028, -0.008, -0.04], [0.73, 0.028, -0.022, -0.04], [0.9, 0, 0, 0], [1, 0, 0, 0]];
-const view = {held: 0, dip: 1, yaw: 0, pitch: 0, swayX: 0, swayY: 0, ads: 0, run: 0, walk: 0};
 const scope = document.createElement('div'); cv.after(scope);
 scope.style.cssText = 'position:fixed;inset:0;pointer-events:none;display:none;background:linear-gradient(#000a,#000a) 50% 50%/62vmin 1px no-repeat,linear-gradient(#000a,#000a) 50% 50%/1px 62vmin no-repeat,radial-gradient(circle at center,transparent 39vmin,#000a 41vmin,#000 46vmin)';
-function holdWeapon(s, me, t, dt, show) {
-  const want = s[me + 7], ease = rate => Math.min(1, dt * rate);
-  view.dip = !show ? 1 : want !== view.held ? Math.min(1, view.dip + dt * 9) : Math.max(0, view.dip - dt * 5);
-  if (view.dip === 1) view.held = want;
-  const i = view.held, speed = s[me + 19], stance = s[me + 18], age = t - s[me + 13];
-  const p = s[me + 11] > 0 && want === i ? clamp(1 - s[me + 11] / (i ? 70 : 140), 0, 1) : 0;
-  view.ads += ((zoomed && !p ? 1 : 0) - view.ads) * ease(14);
-  view.run += ((speed > 6 && !stance && !zoomed && !p && !(age >= 0 && age < 20) ? 1 : 0) - view.run) * ease(8);
-  view.walk += ((s[me + 17] === 0 && stance !== 2 ? clamp(speed / 5, 0, 1.3) : 0) - view.walk) * ease(8);
-  // The weapon trails a little behind the view.
-  const turnY = Math.atan2(Math.sin(yaw - view.yaw), Math.cos(yaw - view.yaw)), turnP = pitch - view.pitch; view.yaw = yaw; view.pitch = pitch;
-  view.swayX += (clamp(turnY * 0.5, -0.035, 0.035) - view.swayX) * ease(10); view.swayY += (clamp(turnP * 0.5, -0.03, 0.03) - view.swayY) * ease(10);
-  const fresh = s[me + 13] > 0 && age >= 0 && age < 30, kick = fresh ? (age < 2 ? 0.6 + age * 0.2 : Math.exp(-(age - 2) / 5)) : 0;
-  const ads = view.ads, run = view.run, loose = 1 - ads * 0.85, breathe = Math.sin(t / 55) * 0.0022 * loose;
-  const reloading = smooth(p, 0, 0.14) - smooth(p, 0.86, 1);
+function holdWeapon(dt, show) {
+  w.anim_view(animPtr + 1536, 32, sp, N, my, yaw, pitch, camBuf()[1], dt, zoomed, show);
+  const v = viewBuf(), i = v[0], g = guns[i];
+  rifleRight.position.fromArray(v, 9); bolt(v[12]); cartridge.visible = !!v[13];
+  pistolLeft.position.fromArray(v, 14); magazine.visible = !!v[17]; slide(v[18]);
+  guns.forEach(o => o.visible = o === g && !!v[19]);
+  g.position.fromArray(v, 20); g.rotation.set(v[23], v[24], v[25]);
 
-  // Working the rifle's bolt after a shot, or holding it open to feed cartridges.
-  const cycle = !i && !p && s[me + 13] > 0 && age >= 12 && age < 50 && s[me + 8] > 0 ? (age - 12) / 38 : 0;
-  const reach = smooth(cycle, 0, 0.25) - smooth(cycle, 0.75, 1), pull = smooth(cycle, 0.25, 0.45) - smooth(cycle, 0.55, 0.75);
-  rifleRight.position.set(0.012 * reach, 0.035 * reach, -0.05 * reach + 0.072 * pull);
-  if (p && !i) path(rifleRight.position, p, RELOAD_RIFLE);
-  bolt(!i && p ? 0.072 * (smooth(p, 0.1, 0.2) - smooth(p, 0.85, 0.92)) : 0.072 * pull);
-  cartridge.visible = !i && ((p > 0.32 && p < 0.5) || (p > 0.6 && p < 0.76));
-  if (p && i) path(pistolLeft.position, p, RELOAD_PISTOL); else pistolLeft.position.set(0, 0, 0);
-  magazine.visible = i === 1 && p > 0.3 && p < 0.68;
-  const empty = i === 1 && s[me + 9] <= 0 && !(p > 0.82);
-  slide(i === 1 && fresh && age < 7 ? 0.035 * (1 - age / 7) : empty ? 0.03 : 0);
-
-  const g = guns[i]; guns.forEach(o => o.visible = o === g && show && !(!i && ads > 0.6));
-  const mix = (hip, aim) => hip + (aim - hip) * ads;
-  const bobX = Math.cos(bob / 2) * 0.014 * view.walk * loose * (1 + run), bobY = -Math.abs(Math.sin(bob / 2)) * 0.014 * view.walk * loose * (1 + run);
-  g.position.set(mix(i ? 0.11 : 0.15, 0) + bobX + view.swayX * loose - run * (i ? 0.02 : 0.08) - reloading * (i ? 0.045 : 0.05),
-    mix(i ? -0.14 : -0.175, i ? -0.064 : -0.12) + bobY + breathe - view.swayY * loose - view.dip * 0.3 + kick * 0.012 * loose - run * (i ? 0.03 : 0.025) + reloading * (i ? 0.025 : 0.01),
-    mix(i ? -0.46 : -0.66, i ? -0.52 : -0.6) + kick * (i ? 0.045 : 0.085) * (1 - ads * 0.4));
-  g.rotation.set(kick * (i ? 0.3 : 0.11) * (1 - ads * 0.55) - view.dip * 0.9 + run * (i ? 0.55 : -0.2) + reloading * (i ? 0.4 : 0.14) - view.swayY * 1.5 * loose,
-    mix(i ? 0.07 : 0.085, 0) + view.swayX * 1.5 * loose + run * (i ? 0.25 : 0.75),
-    -view.swayX * 2 + bobX * 2 + run * (i ? 0 : 0.25) + reloading * (i ? -0.45 : 0.4) - reach * 0.08);
-
-  scope.style.display = show && !i && ads > 0.6 ? 'block' : 'none';
+  scope.style.display = v[26] ? 'block' : 'none';
   spark.position.copy(muzzles[i]).applyQuaternion(g.quaternion).add(g.position);
-  if (zoomed && !want) spark.position.set(0, -0.08, -1.15);
+  if (zoomed && !state()[U0 + my * US + 7]) spark.position.set(0, -0.08, -1.15);
   flash.position.copy(spark.position).z -= 0.35; // ahead of the muzzle, so it does not bleach the hands
 }
 const tracers = [...Array(UNITS)].map(() => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
   new THREE.LineBasicMaterial({color: new THREE.Color(6, 4, 1.5), transparent: true})); l.frustumCulled = false; scene.add(l); return l; });
+const debris = () => { const b = mem(Float32Array, 360); w.world_debris(b.p, b.n); const out = b.a.slice(); b.free(); return out; };
 const nades = [...Array(16)].map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), new THREE.MeshStandardMaterial({color: '#2e3b22', metalness: 0.5, roughness: 0.4})); m.castShadow = true; scene.add(m);
   const boom = new THREE.Group(), fire = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 2), new THREE.MeshBasicMaterial({color: new THREE.Color(9, 3.5, 0.8), transparent: true})), light = new THREE.PointLight('#ff9a3c', 0, 24);
-  const bits = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([...Array(360)].map((_, i) => Math.sin(i * 12.9898) * (i % 3 === 1 ? 0.8 : 1)), 3)), new THREE.PointsMaterial({color: '#3a2c1a', size: 0.14, transparent: true}));
+  const bits = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(debris(), 3)), new THREE.PointsMaterial({color: '#3a2c1a', size: 0.14, transparent: true}));
   boom.add(fire, light, bits); boom.visible = false; scene.add(boom); return {m, boom, fire, light, bits, seen: 0}; });
 // Sixteen always-on point lights would be slow; only the burning ones are lit.
 for (const n of nades) n.boom.remove(n.light);
@@ -608,7 +551,13 @@ const wing = new THREE.BufferGeometry(); wing.setAttribute('position', new THREE
 const birds = new THREE.InstancedMesh(wing, new THREE.MeshBasicMaterial({color: '#15130f', side: THREE.DoubleSide}), 36); birds.frustumCulled = false; scene.add(birds);
 const DROPS = 2500, rainPos = new Float32Array(DROPS * 6);
 const rain = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(rainPos, 3)), new THREE.LineBasicMaterial({color: '#cfe0ee', transparent: true, opacity: 0.35})); rain.frustumCulled = false; scene.add(rain);
-const drops = [...Array(DROPS)].map(() => [Math.random() * 40 - 20, Math.random() * 18, Math.random() * 40 - 20]);
+const drops = mem(Float64Array, DROPS * 3), rainOut = mem(Float32Array, DROPS * 6), cloudSeed = dice();
+w.world_drops(cloudSeed.p, cloudSeed.n, drops.p, drops.n); cloudSeed.free();
+const air = mem(Float64Array, 10), flock = mem(Float32Array, birds.count * 16), trail = mem(Float64Array, 7), burstOut = mem(Float64Array, 16 * 12), shotOut = mem(Float64Array, 3);
+// Level of detail: what never moves is handed to Blood once; each frame it answers with what to draw.
+const ball = s => [s.center.x, s.center.y, s.center.z, s.radius];
+const cellBalls = mem(Float64Array, nearby.flatMap(n => [...ball(n.m.boundingSphere), n.near, n.full])), cellShown = mem(Uint32Array, nearby.length * 2);
+const leafBalls = mem(Float64Array, leafy.flatMap(m => ball(m.boundingSphere))), leafFar = mem(Uint8Array, leafy.length);
 
 const target = new THREE.WebGLRenderTarget(1, 1, {samples: 4, type: THREE.HalfFloatType});
 const composer = new EffectComposer(R, target);
@@ -642,7 +591,6 @@ const resize = () => { R.setSize(innerWidth, innerHeight, false); composer.setSi
 addEventListener('resize', resize); resize();
 graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]);
 
-const MODES = ['Team Deathmatch', 'Moving Zone', 'Battle Royale', 'Free For All'], SIZES = [2, 3, 4, 5, 6], TIMES = [4, 8, 12, 0];
 const rules = {mode: 0, size: 4, time: 4};
 let yaw = 0, pitch = 0, firing = false, aiming = false, clicked = false, playing = false, paused = false, demo = false, recoil = 0, seenShot = -1000;
 let my = 0, net = null, room = null, roster = new Map(), hostId = null, sendState = null, sendLobby = null, running = false, message = '', hostGone = null, heard = 0, players = [];
@@ -660,7 +608,8 @@ for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => ac?.resume
 function audio() {
   if (ac) return;
   ac = new AudioContext(); noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
-  const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const samples = mem(Float32Array, noise.length), rng = dice();
+  w.world_noise(rng.p, rng.n, samples.p, samples.n); noise.getChannelData(0).set(samples.a); samples.free(); rng.free();
   const bed = (cutoff, level) => { const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(); src.buffer = noise; src.loop = true; f.type = 'lowpass'; f.frequency.value = cutoff; g.gain.value = level; src.connect(f).connect(g).connect(ac.destination); src.start(); return g; };
   bed(350, 0.05); rainGain = bed(3500, 0);
 }
@@ -671,31 +620,25 @@ function enter() {
   for (const n of nades) n.seen = 0;
   for (const o of soldiers) o.fired = -1000;
   face(); audio(); screen();
-  feed.length = 0; streak = 0; praise = ''; const s = state(); for (let i = 0; i < UNITS; i++) died[i] = s[U0 + i * US + 21];
+  w.hud_enter(sp, N, hudAt + 80 * 8, 31);
 }
 function newMatch() { w.init(sp, N, seed, ticksFor(), rules.mode, Math.max(rules.size, ...taken().map(s => s % 6 + 1))); }
 function start(watch = false) { demo = watch; my = 0; roster.clear(); newMatch(); enter(); if (!watch) lock(); }
 const lock = () => cv.requestPointerLock()?.catch?.(() => {});
 function screen() {
   document.activeElement?.blur();
-  $('menu').style.display = playing && !paused ? 'none' : '';
-  $('paused').hidden = !playing;
-  $('home').hidden = playing || !!code;
-  $('lobby').hidden = playing || !code;
-  $('rules').hidden = playing || (!!code && !hosting);
-  $('mode').textContent = `Mode: ${MODES[rules.mode]}`;
-  $('size').textContent = rules.mode < 2 ? `Teams: ${rules.size} v ${rules.size}` : `Soldiers: ${rules.size * 2}`;
-  $('time').textContent = rules.mode === 2 ? 'Last one standing' : `Time: ${rules.time ? `${rules.time} min` : 'endless'}`;
-  $('go').hidden = !hosting;
+  const flags = playing | paused << 1 | !!code << 2 | hosting << 3, shown = w.hud_menu_shown(flags, rules.mode);
+  const [mode, size, time, status] = words(w.hud_menu_text(flags, rules.mode, rules.size, rules.time, hudAt + 8 * 160, 4096));
+  $('menu').style.display = shown & 1 ? '' : 'none';
+  ['paused', 'home', 'lobby', 'rules', 'go', 'team'].forEach((id, i) => $(id).hidden = !(shown & 2 << i));
+  $('mode').textContent = mode; $('size').textContent = size; $('time').textContent = time;
   $('quality').textContent = `Graphics: ${chosen}`;
-  $('team').hidden = rules.mode >= 2;
-  $('load').textContent = message || (playing ? 'Paused' : code ? (hosting ? 'Share the code or the link, then start' : 'Waiting for the host') : 'Pick a mode');
+  $('load').textContent = message || status;
 }
-const cycle = (list, value) => list[(list.indexOf(value) + 1) % list.length];
-const change = fn => () => { fn(); screen(); tellLobby(); };
-$('mode').onclick = change(() => rules.mode = (rules.mode + 1) % 4);
-$('size').onclick = change(() => rules.size = cycle(SIZES, rules.size));
-$('time').onclick = change(() => rules.time = cycle(TIMES, rules.time));
+const change = (which, key) => () => { rules[key] = w.hud_next(which, rules[key]); screen(); tellLobby(); };
+$('mode').onclick = change(0, 'mode');
+$('size').onclick = change(1, 'size');
+$('time').onclick = change(2, 'time');
 $('quality').onclick = () => { const names = ['Auto', ...LEVELS.map(l => l.name)]; chosen = names[(names.indexOf(chosen) + 1) % names.length];
   localStorage.setItem('wildwood-graphics', chosen); graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]); screen(); };
 $('play').onclick = () => start();
@@ -713,19 +656,15 @@ $('quit').onclick = async () => { if (code) { await room?.leave(); location.sear
 cv.addEventListener('mousedown', () => { if (playing && !paused && !demo && !document.pointerLockElement) lock(); });
 
 // ---- Online rooms (Trystero finds the other browsers; game data then flows directly between them).
-const ORDER = [0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11];
 const taken = () => [hosting ? my : 0, ...roster.values()];
-function free(side) { const size = running ? state()[19] : 6; return ORDER.find(s => s % 6 < size && !taken().includes(s) && (side === undefined || Math.floor(s / 6) === side)); }
+function free(side) { const seat = withSeats(w, taken(), (p, n) => w.net_free(sp, N, p, n, running, side ?? 2)); return seat < 12 ? seat : undefined; }
 function move(peer) {
   const now = peer === null ? my : roster.get(peer), to = free(1 - Math.floor(now / 6));
   if (to === undefined || running) return;
   if (peer === null) my = net.my = to; else roster.set(peer, to);
   tellLobby();
 }
-function rosterText(slots, mine) {
-  const names = side => slots.filter(s => Math.floor(s / 6) === side).map(s => s === mine ? 'You' : `Player ${s + 1}`).join(', ') || 'bots';
-  return rules.mode < 2 ? `Blue: ${names(0)}  \u00b7  Red: ${names(1)}` : `${slots.length} player${slots.length > 1 ? 's' : ''} in the room, bots fill the rest`;
-}
+const rosterText = (slots, mine) => seatText(w, slots, mine, rules.mode);
 function tellLobby() {
   if (!hosting || !sendLobby) return;
   for (const [peer, slot] of roster) sendLobby({rules, running, slots: taken(), you: slot, players: [...roster]}, peer);
@@ -745,9 +684,9 @@ async function online() {
   players = [];
   // Two browsers can each think they host (a stall, a dropped link). The newer, then bigger, room wins.
   let epoch = 0; const nonce = Math.random();
-  const heir = () => players.slice().sort((a, b) => a[1] - b[1])[0];
+  const heir = () => players[withSeats(w, players.map(p => p[1]), (p, n) => w.net_heir(p, n))];
   const lead = tick => {
-    net = hostNet(sim, (peer, m) => sendState(m, peer), tick);
+    net = hostNet(w, sp, N, (peer, m) => sendState(m, peer), tick);
     data.onMessage((bytes, {peerId}) => net.receive(peerId, floats(bytes)));
     const waiting = new Set();
     const admit = peerId => {
@@ -762,8 +701,7 @@ async function online() {
       if (m?.switch && roster.has(peerId)) { move(peerId); screen(); }
       const theirs = m?.beacon;
       if (!theirs) return;
-      const mine = [epoch, roster.size, nonce], k = mine.findIndex((v, i) => v !== theirs[i]);
-      if (k >= 0 && theirs[k] > mine[k]) location.reload(); // rejoins as a guest: the address has no host flag
+      if (w.net_outranked(epoch, roster.size, nonce, theirs[0], theirs[1], theirs[2])) location.reload(); // rejoins as a guest: the address has no host flag
     });
     room.onPeerJoin(({peerId}) => admit(peerId));
     room.onPeerLeave(({peerId}) => {
@@ -786,7 +724,7 @@ async function online() {
   // Sharing or reloading the address bar must not create a second host.
   if (hosting) { history.replaceState(null, '', `?room=${code}`); lead(0); message = ''; }
   else {
-    net = guestNet(sim, m => hostId && sendState(m, hostId));
+    net = guestNet(w, sp, N, m => hostId && sendState(m, hostId));
     data.onMessage((bytes, {peerId}) => {
       if (peerId !== hostId) return;
       heard = performance.now();
@@ -797,8 +735,7 @@ async function online() {
       if (hosting) return;
       if (peerId === hostId) heard = performance.now(); else if (m?.beacon && m.beacon[0] > epoch) epoch = m.beacon[0];
       if (m?.full) { message = 'That room is full'; return screen(); }
-      // Someone else may only take the host's place once the host has gone quiet.
-      if (!m?.rules || (hostId && peerId !== hostId && (peerId !== heir()?.[0] || performance.now() - heard < 4000))) return;
+      if (!m?.rules || !w.net_accepts(!!hostId, peerId === hostId, peerId === heir()?.[0], performance.now() - heard)) return;
       if (hostId && peerId !== hostId) net.newHost();
       hostId = peerId; players = m.players ?? []; Object.assign(rules, m.rules); message = '';
       if (running && !m.running) running = playing = false;
@@ -829,22 +766,19 @@ screen();
 if (code) online().catch(e => { console.error(e); message = 'Online play could not load. Check your internet connection.'; screen(); });
 
 // Gamepad menus: d-pad moves, A presses, the menu button pauses.
-let padWas = [];
+let padWas = 0;
 function padMenu() {
-  const pad = [...navigator.getGamepads()].find(Boolean); if (!pad) return;
-  const hit = i => pad.buttons[i]?.pressed && !padWas[i];
-  if (hit(9) && playing) { paused = !paused; screen(); }
-  else if (!playing || paused) {
-    const items = [...document.querySelectorAll('#menu button')].filter(b => b.offsetParent && !b.disabled), at = items.indexOf(document.activeElement);
-    const step = hit(15) || hit(13) ? 1 : hit(14) || hit(12) ? -1 : 0;
-    if (items.length && step) items[at < 0 ? 0 : (at + step + items.length) % items.length].focus();
-    if (hit(0)) (at < 0 ? items.find(b => ['resume', 'go', 'play'].includes(b.id)) ?? items[0] : items[at])?.click();
-  }
-  padWas = pad.buttons.map(b => b.pressed);
+  const pad = gamepad(); if (!pad) return;
+  const items = [...document.querySelectorAll('#menu button')].filter(b => b.offsetParent && !b.disabled), down = padBits(pad);
+  w.hud_pad(down, padWas, playing, paused, items.length, items.indexOf(document.activeElement), items.findIndex(b => ['resume', 'go', 'play'].includes(b.id)), hudAt + 16 * 8, 3);
+  const [toggle, focus, click] = hudOut();
+  padWas = down;
+  if (toggle) { paused = !paused; screen(); }
+  items[focus]?.focus(); items[click]?.click();
 }
 const pause = () => { if (!playing || paused) return; paused = true; firing = false; aiming = false; screen(); };
 document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && !demo) pause(); });
-addEventListener('mousemove', e => { if (!document.pointerLockElement) return; const k = aiming ? 0.0009 : 0.0022; yaw -= e.movementX * k; pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY * k)); });
+addEventListener('mousemove', e => { if (!document.pointerLockElement) return; hudOut().set([yaw, pitch]); w.hud_look(hudAt + 16 * 8, 2, e.movementX, e.movementY, aiming); [yaw, pitch] = hudOut(); });
 addEventListener('mousedown', e => { if (!playing || paused) return; if (e.button === 0) { firing = true; clicked = true; } if (e.button === 2) aiming = true; });
 addEventListener('mouseup', e => { if (e.button === 0) firing = false; if (e.button === 2) aiming = false; });
 addEventListener('contextmenu', e => e.preventDefault());
@@ -855,76 +789,65 @@ addEventListener('blur', () => { keys.clear(); firing = false; aiming = false; }
 let zoomed = false;
 function tick() {
   const online = !!net && running;
-  // A closed tab does not always say goodbye: a silent host counts as gone.
-  if (online && !hosting && hostId && performance.now() - heard > 10000) hostGone?.();
+  if (online && !hosting && hostId && w.net_silent(performance.now() - heard)) hostGone?.();
   // Online the match never stops; offline the menu pauses it.
   if (!online && (!playing || (paused && !demo))) return;
-  const own = new Float32Array(12);
-  if (playing && !paused) {
-    const pad = [...navigator.getGamepads()].find(Boolean);
-    const axis = i => pad && Math.abs(pad.axes[i]) > 0.15 ? pad.axes[i] : 0, down = i => +!!pad?.buttons[i]?.pressed;
-    const k = c => keys.has(c) ? 1 : 0;
-    zoomed = aiming || !!down(6);
-    const turn = zoomed ? 0.4 : 1;
-    yaw -= (axis(2) * 0.045 + (k('ArrowRight') - k('ArrowLeft')) * 0.035) * turn;
-    pitch = Math.max(-1.4, Math.min(1.4, pitch - (axis(3) * 0.03 - (k('ArrowUp') - k('ArrowDown')) * 0.02) * turn));
-    own.set([k('KeyD') - k('KeyA') + axis(0), k('KeyW') - k('KeyS') - axis(1), yaw, pitch + recoil,
-      +(firing || clicked || k('Enter') || down(7)), +(k('KeyR') || down(2)), +(k('ShiftLeft') || down(10)), +(k('Space') || down(0)), +(k('KeyC') || down(1)), +(k('KeyQ') || down(3)), +(k('KeyG') || down(5)), +zoomed]);
-    clicked = false;
-  } else own.set([0, 0, yaw, pitch]);
+  const pad = gamepad();
+  hudRaw().set([...[0, 1, 2, 3].map(i => pad?.axes[i] ?? 0), padBits(pad), KEYS.reduce((m, c, i) => m | (keys.has(c) ? 1 << i : 0), 0),
+    firing, clicked, aiming, yaw, pitch, recoil, playing && !paused, zoomed]);
+  w.hud_input(hudAt, 14, hudAt + 16 * 8, 16);
+  const out = hudOut(), own = new Float32Array(out.subarray(0, 12)), calmer = out[15];
+  yaw = out[12]; pitch = out[13]; zoomed = !!out[14];
+  if (playing && !paused) clicked = false;
   if (online) net.step(own);
   else { const inputs = new Float32Array(144); inputs.set(own); sim.step(inputs, demo ? 0 : 1); }
-  recoil *= 0.86;
+  recoil = calmer;
 }
 
-// Kill feed, streaks, damage direction and scoreboard are all read from the match state.
-const died = new Float32Array(UNITS), feed = [];
-let streak = 0, praise = '', praiseAt = 0;
-const nameOf = i => i === my && !demo ? 'You' : `Player ${i + 1}`;
-function report(s, t, mode, size, mine) {
-  for (let i = 0; i < UNITS; i++) {
-    const u = U0 + i * US, deaths = s[u + 21], was = died[i]; died[i] = deaths;
-    if (!playing || deaths <= was || i % 6 >= size) continue;
-    let by = -1; for (let k = 0; k < UNITS; k++) if (k !== i && s[U0 + k * US + 30] === -s[u + 31]) by = k;
-    if (t - s[u + 31] > 90) by = -1; // the zone got them
-    feed.push({text: by < 0 ? `${nameOf(i)} went down` : `${nameOf(by)}  \u25b8  ${nameOf(i)}`, at: performance.now()});
-    if (i === my) streak = 0;
-    else if (by === my && !demo) { praise = ['', 'GOT ONE', 'DOUBLE', 'TRIPLE', 'ON A RAMPAGE', 'UNSTOPPABLE'][Math.min(++streak, 5)]; praiseAt = performance.now(); }
-  }
-  const now = performance.now();
-  while (feed.length && (now - feed[0].at > 5000 || feed.length > 5)) feed.shift();
-  const lines = playing ? feed.map(f => f.text).join('\n') : '';
+// Score line, banner, kill feed, damage direction, scoreboard and map marks: hud.blood decides, this draws.
+const mapg = $('map').getContext('2d'), DOTS = ['#fff6', '#c99bff', '#4aa8ff', '#ff5340'];
+function report(mine) {
+  const pad = gamepad();
+  hudArgs().set([my, demo | playing << 1 | paused << 2 | !!document.pointerLockElement << 3 | !!pad << 4 | (keys.has('Tab') || !!pad?.buttons[8]?.pressed) << 5, yaw, hudFps[0], zoomed, performance.now()]);
+  const length = w.hud_frame(sp, N, hudAt + 112 * 8, 6, hudAt + 80 * 8, 31, hudAt + 16 * 8, 64, hudAt + 8 * 160, 4096);
+  const [top, banner, hp, ammo, lines, board] = words(length), out = hudOut();
+  $('top').textContent = top;
+  if ($('banner').textContent !== banner) $('banner').textContent = banner;
+  $('hp').textContent = hp; $('ammo').textContent = ammo;
   if ($('feed').innerText !== lines) $('feed').innerText = lines;
-
-  const me = U0 + my * US, since = t - s[me + 31];
-  $('dir').style.opacity = mine && s[me + 31] > 0 && since >= 0 && since < 60 ? 1 - since / 60 : 0;
-  // Screen angle of whoever hit you, relative to where you look.
-  $('dir').style.transform = `rotate(${yaw - Math.atan2(-(s[me + 25] - s[me]), -(s[me + 26] - s[me + 2]))}rad)`;
-
-  const pad = [...navigator.getGamepads()].find(Boolean);
-  const show = playing && !paused && (s[6] > 0 || keys.has('Tab') || !!pad?.buttons[8]?.pressed);
-  $('board').hidden = !show;
-  if (!show) return;
-  const rows = [...Array(UNITS).keys()].filter(i => i % 6 < size).sort((a, b) => s[U0 + b * US + 20] - s[U0 + a * US + 20] || s[U0 + a * US + 21] - s[U0 + b * US + 21]);
-  $('board').replaceChildren(...[null, ...rows].map(i => {
+  $('cross').style.opacity = out[3];
+  $('hit').style.opacity = out[0]; $('hit').style.color = out[1] ? '#ff4433' : '#fff';
+  $('hurt').style.opacity = out[2];
+  $('dir').style.opacity = out[4]; $('dir').style.transform = `rotate(${out[5]}rad)`;
+  $('board').hidden = !out[6];
+  if (out[6]) $('board').replaceChildren(...board.split('\n').map((row, i) => {
     const tr = document.createElement('tr');
-    if (i === my && !demo) tr.className = 'me';
-    const cells = i === null ? ['Soldier', 'Kills', 'Deaths'] : [mode < 2 ? `${nameOf(i)} (${i < 6 ? 'blue' : 'red'})` : nameOf(i), s[U0 + i * US + 20], s[U0 + i * US + 21]];
-    tr.append(...cells.map(c => Object.assign(document.createElement(i === null ? 'th' : 'td'), {textContent: c})));
+    if (i === out[7]) tr.className = 'me';
+    tr.append(...row.split('\t').map(c => Object.assign(document.createElement(i ? 'td' : 'th'), {textContent: c})));
     return tr;
   }));
+  if (!mine) return;
+  mapg.clearRect(0, 0, 150, 150); mapg.save(); mapg.translate(75, 75); mapg.rotate(yaw);
+  for (let k = 0; k < out[8]; k++) {
+    const [x, y, r, color] = out.subarray(9 + k * 4, 13 + k * 4);
+    mapg.beginPath(); mapg.arc(x, y, r, 0, 7);
+    if (color === 1) { mapg.strokeStyle = DOTS[1]; mapg.lineWidth = 2; mapg.stroke(); } else { mapg.fillStyle = DOTS[color]; mapg.fill(); }
+  }
+  mapg.restore(); mapg.fillStyle = '#ffd23f'; mapg.beginPath(); mapg.moveTo(75, 68); mapg.lineTo(80, 81); mapg.lineTo(70, 81); mapg.fill();
 }
 
-const v = new THREE.Vector3(), from = new THREE.Vector3(), v3c = new THREE.Color(), v3b = new THREE.Vector3(), mapg = $('map').getContext('2d');
-let prevDraw = performance.now(), bob = 0, eyeY = 1.62, flockAt = -1e9, fps = 60;
+const v = new THREE.Vector3(), from = new THREE.Vector3(), v3c = new THREE.Color(), v3b = new THREE.Vector3();
+let prevDraw = performance.now(), flockAt = -1e9, hudFps = [60, 0];
 function draw() {
   const s = state(), now = performance.now(), dt = Math.min(0.05, (now - prevDraw) / 1000); prevDraw = now;
   const t = s[0], me = U0 + my * US, myAlive = s[me + 5] > 0, storm = playing ? s[11] : 0, mode = s[15], solo = mode >= 2, size = s[19];
   const inMatch = i => i % 6 < size, friend = i => i !== my && !solo && s[U0 + i * US + 6] === s[me + 6];
-  wind.value = now / 1000; gust.value = 1 + storm * 2.5;
-  water.offset.x = now / 26000; water.offset.y = now / 9000;
-  scene.fog.density = 0.014 + storm * 0.032; scene.fog.color.set('#b4c3b0').lerp(v3c.set('#6f7b82'), storm);
-  scene.backgroundIntensity = 1 - storm * 0.65; sun.intensity = 3.2 - storm * 2.5; R.toneMappingExposure = 1.08 - storm * 0.2;
+  w.world_weather(storm, now, air.p, air.n);
+  const [windAt, gusting, waterU, waterV, haze, skyLight, sunLight, exposure, rainLoud, falling] = air.a;
+  wind.value = windAt; gust.value = gusting;
+  water.offset.x = waterU; water.offset.y = waterV;
+  scene.fog.density = haze; scene.fog.color.set('#b4c3b0').lerp(v3c.set('#6f7b82'), storm);
+  scene.backgroundIntensity = skyLight; sun.intensity = sunLight; R.toneMappingExposure = exposure;
 
   soldiers.forEach((o, i) => {
     const u = U0 + i * US;
@@ -933,29 +856,29 @@ function draw() {
     const tone = !playing || demo ? (i < 6 ? 'blue' : 'red') : friend(i) ? 'blue' : 'red';
     if (o.tone !== tone) { o.tone = tone; for (const m of o.skins) m.color.set(TONES[tone]); }
     o.root.position.set(s[u], s[u + 1], s[u + 2]); o.root.rotation.set(0, s[u + 3], 0);
-    if (o.root.visible) animate(o, u, s, t, dt);
+    if (o.root.visible) animate(o, dt);
     const shot = s[u + 13], age = t - shot, tr = tracers[i], mine = i === my && !demo;
     tr.visible = inMatch(i) && age >= 0 && age < 4;
     if (tr.visible) {
-      if (mine) spark.getWorldPosition(from); else from.set(s[u] - Math.sin(s[u + 3]) * 0.8, s[u + 1] + 1.35, s[u + 2] - Math.cos(s[u + 3]) * 0.8);
-      tr.geometry.setFromPoints([from, v.set(s[u + 14], s[u + 15], s[u + 16])]); tr.material.opacity = 1 - age / 4;
+      w.world_tracer(sp, N, u, age, trail.p, trail.n); const line = trail.a;
+      if (mine) spark.getWorldPosition(from); else from.fromArray(line);
+      tr.geometry.setFromPoints([from, v.fromArray(line, 3)]); tr.material.opacity = line[6];
     }
     // A few ticks of slack: several ticks can pass per frame, and online corrections can move a shot by one.
-    if (playing && inMatch(i) && age >= 0 && age < 8 && Math.abs(shot - o.fired) > 5) { o.fired = shot; const d = Math.hypot(s[u] - cam.position.x, s[u + 2] - cam.position.z); burst(mine ? 0.45 : 0.4 / (1 + d / 7), mine ? 2200 : 2600 / (1 + d / 20), 0.28); }
+    if (playing && inMatch(i) && age >= 0 && age < 8 && Math.abs(shot - o.fired) > 5) { o.fired = shot; w.world_shot(+mine, s[u] - cam.position.x, s[u + 2] - cam.position.z, shotOut.p, shotOut.n); burst(...shotOut.a); }
   });
 
-  let quake = 0;
+  const quake = w.world_nades(sp, N, cam.position.x, cam.position.y, cam.position.z, +playing, burstOut.p, burstOut.n), blown = burstOut.a;
   const lights = [];
   nades.forEach((n, i) => {
-    const g = G0 + i * 10, live = s[g + 6] > 0, at = s[g + 8], age = (t - at) / 60;
-    n.m.visible = live; n.m.position.set(s[g], s[g + 1], s[g + 2]);
-    n.boom.visible = at > 0 && age >= 0 && age < 1.2 && playing;
-    if (!n.boom.visible) return;
-    n.boom.position.set(s[g], s[g + 1], s[g + 2]);
-    n.fire.scale.setScalar(0.4 + Math.sqrt(age) * 3.2); n.fire.material.opacity = Math.max(0, 1 - age * 3); lights.push([n.boom.position, Math.max(0, 90 * (1 - age * 2.5))]);
-    n.bits.scale.set(age * 7, Math.max(0.1, age * 9 - age * age * 9), age * 7); n.bits.material.opacity = 1 - age / 1.2;
-    const d = n.boom.position.distanceTo(cam.position); quake = Math.max(quake, Math.max(0, 1 - age * 2) * Math.max(0, 1 - d / 20));
-    if (Math.abs(n.seen - at) > 5) { n.seen = at; burst(1 / (1 + d / 12), 500, 0.9); }
+    const [live, x, y, z, boom, ball, glow, light, spread, height, fade, loud] = blown.subarray(i * 12, i * 12 + 12), at = s[G0 + i * 10 + 8];
+    n.m.visible = !!live; n.m.position.set(x, y, z);
+    n.boom.visible = !!boom;
+    if (!boom) return;
+    n.boom.position.set(x, y, z);
+    n.fire.scale.setScalar(ball); n.fire.material.opacity = glow; lights.push([n.boom.position, light]);
+    n.bits.scale.set(spread, height, spread); n.bits.material.opacity = fade;
+    if (Math.abs(n.seen - at) > 5) { n.seen = at; burst(loud, 500, 0.9); }
   });
   blasts.forEach((l, i) => { l.intensity = lights[i]?.[1] ?? 0; if (lights[i]) l.position.copy(lights[i][0]); });
 
@@ -967,32 +890,15 @@ function draw() {
   if (playing && s[16] > 0 && t - s[16] < 2) flockAt = now;
   const fly = (now - flockAt) / 1000;
   birds.visible = fly < 6;
-  if (birds.visible) for (let i = 0; i < 36; i++) {
-    const a = i * 2.4, spread = fly * (2.5 + (i % 5) * 0.7);
-    dummy.position.set(s[17] + Math.cos(a) * (1 + spread), ground(s[17], s[18]) + 4 + fly * (2.6 + (i % 7) * 0.35), s[18] + Math.sin(a) * (1 + spread));
-    dummy.rotation.set(0, -a + Math.PI / 2, 0); dummy.scale.set(1, 1 + Math.sin(now / 45 + i) * 7, 1); dummy.updateMatrix(); birds.setMatrixAt(i, dummy.matrix);
-  }
+  if (birds.visible) { w.world_birds(sp, N, fly, now, flock.p, flock.n); birds.instanceMatrix.array.set(flock.a); }
   birds.instanceMatrix.needsUpdate = true;
 
   const mine = !demo && playing;
-  // Out of a royale: watch whoever is still standing.
-  let watched = -1;
-  if (mine && mode === 2 && !myAlive) for (let i = 0; i < UNITS; i++) if (s[U0 + i * US + 5] > 0) { watched = U0 + i * US; break; }
-  if (!mine) {
-    const a = now / 24000; cam.position.set(Math.sin(a) * 30, 15, Math.cos(a) * 30); cam.lookAt(0, 0, 0); cam.fov = 60;
-  } else if (watched >= 0) {
-    const a = s[watched + 3];
-    cam.position.set(s[watched] + Math.sin(a) * 3.5, s[watched + 1] + 2.6, s[watched + 2] + Math.cos(a) * 3.5); cam.rotation.set(-0.2, a, 0); cam.fov = 74;
-  } else {
-    if (s[me + 13] > seenShot + 5 || s[me + 13] < seenShot - 600) { if (s[me + 13] > 0) recoil += s[me + 7] ? 0.022 : 0.06; seenShot = s[me + 13]; }
-    if (s[me + 19] > 0.3 && s[me + 17] === 0 && s[me + 18] !== 2) bob += dt * s[me + 19] * 2.1;
-    const stance = s[me + 18];
-    eyeY += ((myAlive ? (stance === 0 ? 1.62 : 1.05) : 0.4) - eyeY) * 0.25;
-    cam.position.set(s[me], s[me + 1] + eyeY + Math.sin(bob) * 0.035, s[me + 2]);
-    cam.rotation.set(pitch + recoil + (Math.random() - 0.5) * quake * 0.08, yaw + (Math.random() - 0.5) * quake * 0.08, !myAlive ? 0.5 : stance === 2 ? 0.07 : 0);
-    const fov = zoomed ? (s[me + 7] ? 55 : 28) : stance === 2 || s[me + 19] > 6 ? 82 : 74;
-    cam.fov += (fov - cam.fov) * 0.25;
-  }
+  const c = camBuf(); c[2] = cam.fov; c[3] = seenShot; c[4] = recoil;
+  w.anim_camera(animPtr + 1664, 16, sp, N, my, mine, now / 24000, yaw, pitch, dt, zoomed, quake, Math.random() - 0.5, Math.random() - 0.5);
+  const k = camBuf(); seenShot = k[3]; recoil = k[4];
+  cam.position.fromArray(k, 5); cam.fov = k[2];
+  if (k[11]) cam.lookAt(0, 0, 0); else cam.rotation.set(k[8], k[9], k[10]);
   cam.updateProjectionMatrix();
   sun.target.position.set(cam.position.x, 0, cam.position.z); sun.position.set(cam.position.x + 45, 30, cam.position.z - 30);
   cam.updateMatrixWorld();
@@ -1000,60 +906,28 @@ function draw() {
   const facing = cam.getWorldDirection(from).dot(v3b.set(45, 30, -30).normalize());
   shafts.uniforms.sunAt.value.set(v.x * 0.5 + 0.5, v.y * 0.5 + 0.5); shafts.uniforms.power.value = Math.max(0, facing) * (1 - storm);
   // Grass thins to half towards the edge of its range.
-  for (const n of nearby) { const c = n.m.boundingSphere, d = (c.center.distanceTo(cam.position) - c.radius) / (n.near * level.reach);
-    n.m.visible = d < 1; n.m.count = Math.floor(n.full * level.grass * (1 - 0.5 * Math.min(1, Math.max(0, (d - 0.35) / 0.65)))); }
-  for (const m of leafy) { const c = m.boundingSphere; m.userData.far = c.center.distanceTo(cam.position) - c.radius > 24 * level.reach; }
+  const eye = cam.position;
+  w.world_cull(cellBalls.p, cellBalls.n, eye.x, eye.y, eye.z, level.reach, level.grass, cellShown.p, cellShown.n);
+  const shown = cellShown.a; nearby.forEach((n, i) => { n.m.visible = !!shown[i * 2]; n.m.count = shown[i * 2 + 1]; });
+  w.world_far(leafBalls.p, leafBalls.n, eye.x, eye.y, eye.z, level.reach, leafFar.p, leafFar.n);
+  const far = leafFar.a; leafy.forEach((m, i) => { m.userData.far = !!far[i]; });
 
   const weapon = s[me + 7], age = t - s[me + 13];
-  holdWeapon(s, me, t, dt, mine && myAlive);
+  holdWeapon(dt, mine && myAlive);
   const lit = mine && age >= 0 && age < 4; flash.intensity = lit ? 6 : 0; spark.visible = lit && !(zoomed && !weapon);
   if (lit) { spark.scale.setScalar(0.6 + Math.random() * 0.7); spark.rotation.z = Math.random() * 6.3; }
 
-  rain.visible = storm > 0.05; rain.geometry.setDrawRange(0, Math.floor(DROPS * storm) * 2);
-  if (rain.visible) { drops.forEach((d, i) => { d[1] -= dt * 19; if (d[1] < 0) d[1] += 18;
-    const x = cam.position.x + d[0], y = cam.position.y - 6 + d[1], z = cam.position.z + d[2]; rainPos.set([x, y, z, x + 0.03, y + 0.55, z], i * 6); });
+  rain.visible = storm > 0.05; rain.geometry.setDrawRange(0, falling * 2);
+  if (rain.visible) { w.world_rain(drops.p, drops.n, dt, cam.position.x, cam.position.y, cam.position.z, rainOut.p, rainOut.n); rainPos.set(rainOut.a);
     rain.geometry.attributes.position.needsUpdate = true; }
-  if (rainGain) rainGain.gain.value = storm * 0.12;
+  if (rainGain) rainGain.gain.value = rainLoud;
 
-  fps += (1 / Math.max(dt, 0.001) - fps) * 0.02;
-  // shortcut: only steps down; a reload or the menu button brings the quality back.
-  slow = chosen === 'Auto' && playing && !document.hidden && fps < 45 ? slow + dt : 0;
-  if (slow > 4 && level !== LEVELS[2]) { slow = 0; fps = 60; graphics(LEVELS[LEVELS.indexOf(level) + 1]); }
-  const show = mine ? '' : 'none';
-  for (const id of ['cross', 'hp', 'ammo', 'map']) $(id).style.display = show;
-  $('cross').style.opacity = zoomed && !weapon ? 1 : zoomed ? 0.4 : 1;
-  $('hp').textContent = `+ ${Math.ceil(s[me + 5])}`;
-  $('ammo').textContent = `${s[me + 11] > 0 ? 'RELOADING' : weapon ? `PISTOL ${s[me + 9]} / 12` : `RIFLE ${s[me + 8]} / 5`}  ·  G ${s[me + 24]}`;
-  const struck = Math.abs(s[me + 30]);
-  $('hit').style.opacity = mine && struck > 0 && t - struck < 14 && t >= struck ? 1 : 0; $('hit').style.color = s[me + 30] < 0 ? '#ff4433' : '#fff';
-  $('hurt').style.opacity = mine && s[me + 31] > 0 && t >= s[me + 31] ? Math.max(0, 1 - (t - s[me + 31]) / 40) : 0;
-  const left = Math.max(0, Math.ceil((s[2] - t) / 60)), clock = s[2] ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : 'ENDLESS';
-  let best = 0; for (let i = 1; i < UNITS; i++) if (inMatch(i) && s[U0 + i * US + 20] > s[U0 + best * US + 20]) best = i;
-  const who = i => i === my && !demo ? 'YOU' : `PLAYER ${i + 1}`, kills = i => s[U0 + i * US + 20];
-  const score = mode === 2 ? `${s[21]} LEFT   \u00b7   KILLS ${kills(my)}` : mode === 3 ? `KILLS ${kills(my)}   ${clock}   LEADER ${who(best)} ${kills(best)}` : `BLUE ${s[3]}   ${clock}   RED ${s[4]}`;
-  $('top').textContent = playing ? `${score}   \u00b7   ${Math.round(fps)} fps${storm > 0.3 ? '   \u00b7   STORM' : ''}` : '';
-  let banner = '';
-  if (playing && s[6] > 0) banner = mode === 2 ? (s[22] < 0 ? 'DRAW' : `${who(s[22])} WIN${s[22] === my && !demo ? '' : 'S'}`)
-    : mode === 3 ? `${who(best)} WIN${best === my && !demo ? '' : 'S'}` : s[3] > s[4] ? 'BLUE WINS' : s[4] > s[3] ? 'RED WINS' : 'DRAW';
-  else if (mine && !myAlive) banner = mode === 2 ? 'YOU ARE OUT' : `BACK IN ${Math.ceil(Math.max(0, s[me + 12]) / 60)}`;
-  else if (mine && !paused && !document.pointerLockElement && !navigator.getGamepads().some(Boolean)) banner = 'CLICK TO AIM';
-  else if (mine && praise && performance.now() - praiseAt < 1600) banner = praise;
-  else if (mine && mode === 2 && t < 1200) banner = `CIRCLE CLOSES IN ${Math.ceil((1200 - t) / 60)}`;
-  if ($('banner').textContent !== banner) $('banner').textContent = banner;
-  report(s, t, mode, size, mine);
-
-  if (mine) {
-    mapg.clearRect(0, 0, 150, 150); mapg.save(); mapg.translate(75, 75); mapg.rotate(yaw);
-    const dot = (x, z, color, r) => { mapg.fillStyle = color; mapg.beginPath(); mapg.arc((x - s[me]) * 1.5, (z - s[me + 2]) * 1.5, r, 0, 7); mapg.fill(); };
-    if (mode === 1) dot(s[12], s[13], '#fff6', 8);
-    if (mode === 2) { mapg.strokeStyle = '#c99bff'; mapg.lineWidth = 2; mapg.beginPath(); mapg.arc((s[12] - s[me]) * 1.5, (s[13] - s[me + 2]) * 1.5, s[20] * 1.5, 0, 7); mapg.stroke(); }
-    // Enemies show only for a moment after they fire.
-    for (let i = 0; i < UNITS; i++) {
-      const u = U0 + i * US; if (i === my || !inMatch(i) || s[u + 5] <= 0) continue;
-      if (friend(i)) dot(s[u], s[u + 2], '#4aa8ff', 4); else if (t - s[u + 13] < 90 && t >= s[u + 13]) dot(s[u], s[u + 2], '#ff5340', 4);
-    }
-    mapg.restore(); mapg.fillStyle = '#ffd23f'; mapg.beginPath(); mapg.moveTo(75, 68); mapg.lineTo(80, 81); mapg.lineTo(70, 81); mapg.fill();
-  }
+  hudOut().set(hudFps);
+  const slower = w.hud_fps(hudAt + 16 * 8, 2, dt, chosen === 'Auto' && playing && !document.hidden, LEVELS.indexOf(level));
+  hudFps = [...hudOut().subarray(0, 2)];
+  if (slower) graphics(LEVELS[LEVELS.indexOf(level) + 1]);
+  for (const id of ['cross', 'hp', 'ammo', 'map']) $(id).style.display = mine ? '' : 'none';
+  report(mine);
   composer.render();
 }
 

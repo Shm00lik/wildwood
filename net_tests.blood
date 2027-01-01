@@ -1,0 +1,244 @@
+namespace shooter
+
+const N: u64 = T0 + SIDE * SIDE
+
+fn world(seed: u32, size: u32) -> Vec<f32> {
+    let s: Vec<f32> = Vec.filled(N, 0.0)
+    new_match(mut s, seed, 0, 0, size)
+    s
+}
+
+fn buffer(len: u64) -> Vec<f32> {
+    Vec.filled(len, 0.0)
+}
+
+fn same(a: Vec<f32>, b: Vec<f32>) -> bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    a.len() == b.len()
+}
+
+fn finite(a: Vec<f32>) -> bool {
+    for i in 0..a.len() {
+        if !std.f32.is_finite(a[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// A link: messages arrive in order after a little jitter, except slow ones (snapshots go in pieces),
+// which later small ones overtake. `clock` is the time the last message got through.
+fn post(mut wire: Vec<Vec<f32>>, mut due: Vec<u64>, mut to: Vec<u64>, mut clock: Vec<u64>, dest: u64, now: u64, slow: u64, m: [f32]) {
+    let at: u64 = std.num.max(clock[dest], now + 4 + now * 7 % 5)
+    clock[dest] = at
+    wire.push(m.to_vec())
+    due.push(at + slow)
+    to.push(dest)
+}
+
+test "two laggy guests stay in step with the host, then one takes over when it leaves" {
+    let sims: Vec<Vec<f32>> = [world(5, 4), world(5, 4), world(5, 4)]
+    let seats: Vec<u32> = [0, 6, 1]
+    let host = buffer(net_host_len().to_u64())
+    net_host_start(mut host, 0.0)
+    let g1 = buffer(net_guest_len(N.to_u32()).to_u64())
+    let g2 = buffer(net_guest_len(N.to_u32()).to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    let wire: Vec<Vec<f32>> = []
+    let due: Vec<u64> = []
+    let to: Vec<u64> = []
+    // Destinations: 0 the host from guest 1, 1 guest 1, 2 guest 2, 3 the host from guest 2.
+    let clock: Vec<u64> = Vec.filled(4, 0)
+    let history: Vec<Vec<f32>> = []
+    for n in 1..3 {
+        let len: u32 = net_host_join(mut host, sims[0].view_of(), seats[n], mut out)
+        post(mut wire, mut due, mut to, mut clock, n, 0, 20, out.view_of()[0..len.to_u64()])
+    }
+    for now in 0..900 {
+        let i: u64 = 0
+        loop {
+            if i >= wire.len() {
+                break
+            }
+            if due[i] > now {
+                i += 1
+                continue
+            }
+            let dest: u64 = to[i]
+            let m: Vec<f32> = wire[i].clone()
+            if dest == 1 {
+                net_guest_receive(mut g1, mut sims[1], m.view_of())
+            } else if dest == 2 {
+                net_guest_receive(mut g2, mut sims[2], m.view_of())
+            } else {
+                net_host_receive(mut host, if dest == 0 { seats[1] } else { seats[2] }, m.view_of())
+            }
+            // Delivered: never look at it again.
+            due[i] = std.u64.MAX
+            i += 1
+        }
+        own[1] = if now < 700 { 1.0 } else { 0.0 }
+        own[2] = now.to_f32() / 200.0
+        own[4] = if now % 90 == 0 { 1.0 } else { 0.0 }
+        own[6] = 1.0
+        own[7] = if now % 120 == 0 { 1.0 } else { 0.0 }
+        let len: u32 = net_host_step(mut host, mut sims[0], own.view_of(), mut out)
+        history.push(sims[0].clone())
+        post(mut wire, mut due, mut to, mut clock, 1, now, 0, out.view_of()[0..len.to_u64()])
+        post(mut wire, mut due, mut to, mut clock, 2, now, 0, out.view_of()[0..len.to_u64()])
+        net_guest_step(mut g1, mut sims[1], own.view_of(), mut up)
+        post(mut wire, mut due, mut to, mut clock, 0, now, 0, up.view_of())
+        net_guest_step(mut g2, mut sims[2], own.view_of(), mut up)
+        post(mut wire, mut due, mut to, mut clock, 3, now, 0, up.view_of())
+    }
+
+    // Both guests keep up, agree with the host's history and predict close to it.
+    assert g1[2] > 850.0
+    assert g2[2] > 850.0
+    assert same(g1.view_of()[16..16 + N].to_vec(), history[g1[2].to_u64() - 1].clone())
+    assert same(g2.view_of()[16..16 + N].to_vec(), history[g2[2].to_u64() - 1].clone())
+    for n in 1..3 {
+        let u: u64 = U0 + seats[n].to_u64() * US
+        assert len(sims[n][u] - sims[0][u], sims[n][u + 2] - sims[0][u + 2]) < 1.0
+    }
+
+    // A NaN input is refused.
+    let bad = buffer(14)
+    bad[0] = 1.0
+    bad[1] = 9999.0
+    bad[2] = std.f32.NAN
+    net_host_receive(mut host, seats[1], bad.view_of())
+    for i in 0..12 {
+        own[i] = 0.0
+    }
+    net_host_step(mut host, mut sims[0], own.view_of(), mut out)
+    assert finite(sims[0].clone())
+
+    // The host leaves: guest 1 carries on from its last confirmed tick, guest 2 follows it.
+    wire.clear()
+    due.clear()
+    to.clear()
+    clock = Vec.filled(4, 0)
+    let took: f32 = g1[2]
+    for i in 0..N {
+        sims[1][i] = g1[16 + i]
+    }
+    net_host_start(mut host, took)
+    net_host_seat(mut host, seats[1])
+    // A stale tick from the old host.
+    let stale: Vec<f32> = [2.0, g2[2] + 3.0, 1.0, 0.0]
+    net_guest_receive(mut g2, mut sims[2], stale.view_of())
+    net_guest_new_host(mut g2)
+    let first: u32 = net_host_join(mut host, sims[1].view_of(), seats[2], mut out)
+    post(mut wire, mut due, mut to, mut clock, 2, 900, 0, out.view_of()[0..first.to_u64()])
+    let after: Vec<Vec<f32>> = []
+    for now in 900..1200 {
+        let i: u64 = 0
+        loop {
+            if i >= wire.len() {
+                break
+            }
+            if due[i] <= now {
+                let m: Vec<f32> = wire[i].clone()
+                if to[i] == 2 {
+                    net_guest_receive(mut g2, mut sims[2], m.view_of())
+                } else {
+                    net_host_receive(mut host, seats[2], m.view_of())
+                }
+                due[i] = std.u64.MAX
+            }
+            i += 1
+        }
+        own[1] = 1.0
+        own[2] = now.to_f32() / 200.0
+        let len: u32 = net_host_step(mut host, mut sims[1], own.view_of(), mut out)
+        after.push(sims[1].clone())
+        post(mut wire, mut due, mut to, mut clock, 2, now, 0, out.view_of()[0..len.to_u64()])
+        net_guest_step(mut g2, mut sims[2], own.view_of(), mut up)
+        post(mut wire, mut due, mut to, mut clock, 3, now, 0, up.view_of())
+    }
+    assert g2[2] > took + 250.0
+    assert same(g2.view_of()[16..16 + N].to_vec(), after[g2[2].to_u64() - took.to_u64() - 1].clone())
+}
+
+test "a backlog of inputs is dropped without losing a button press" {
+    let s = world(1, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    net_host_start(mut h, 0.0)
+    net_host_join(mut h, s.view_of(), 6, mut out)
+    let m = buffer(14)
+    m[0] = 1.0
+    for seq in 1..=10 {
+        m[1] = seq.to_f32()
+        // Jump pressed in the very first message only.
+        m[9] = if seq == 1 { 1.0 } else { 0.0 }
+        net_host_receive(mut h, 6, m.view_of())
+    }
+    let own = buffer(12)
+    let n: u32 = net_host_step(mut h, mut s, own.view_of(), mut out)
+    assert n == 32
+    assert out[3] == 2.0
+    assert out[18] == 6.0
+    // Ten arrived, six are kept: the oldest left is seq 5, carrying the jump.
+    assert out[19] == 5.0
+    assert out[20 + 7] == 1.0
+}
+
+test "a guest ignores malformed messages" {
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    net_guest_start(mut g)
+    let bad: Vec<Vec<f32>> = [[3.0, 5.0, 0.0, 1.0], [2.0, 1.0, 1.0, 99.0], [2.0, 1.0, 1.0, 1.0], [2.0, std.f32.NAN, 1.0, 0.0], [2.0, 1.0, 1.0, 1.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+    for i in 0..bad.len() {
+        net_guest_receive(mut g, mut s, bad[i].view_of())
+    }
+    assert g[1] == 0.0
+    assert same(s, world(1, 4))
+}
+
+test "seats fill evenly, switching and a full room" {
+    let s = world(1, 2)
+    let none: Vec<u8> = []
+    let two: Vec<u8> = [0, 6]
+    let four: Vec<u8> = [0, 6, 1, 7]
+    assert net_free(s.view_of(), none.view_of(), false, 2) == 0
+    assert net_free(s.view_of(), two.view_of(), false, 2) == 1
+    assert net_free(s.view_of(), two.view_of(), false, 1) == 7
+    // A running 2 v 2 has no room for a fifth.
+    assert net_free(s.view_of(), four.view_of(), true, 2) == 12
+    assert net_free(s.view_of(), four.view_of(), false, 2) == 2
+}
+
+test "roster text" {
+    let slots: Vec<u8> = [0, 6, 1]
+    let one: Vec<u8> = [0]
+    assert roster(slots.view_of(), 6, 0).to_str()? == "Blue: Player 1, Player 2  \u{b7}  Red: You"
+    assert roster(one.view_of(), 0, 1).to_str()? == "Blue: You  \u{b7}  Red: bots"
+    assert roster(one.view_of(), 0, 2).to_str()? == "1 player in the room, bots fill the rest"
+    assert roster(slots.view_of(), 0, 3).to_str()? == "3 players in the room, bots fill the rest"
+}
+
+test "takeover and two-hosts rules" {
+    let seats: Vec<u8> = [7, 1, 6]
+    let none: Vec<u8> = []
+    assert net_heir(seats.view_of()) == 1
+    assert net_heir(none.view_of()) == 0
+    assert net_accepts(false, false, false, 0.0)
+    assert net_accepts(true, true, false, 0.0)
+    assert !net_accepts(true, false, true, 3999.0)
+    assert net_accepts(true, false, true, 4000.0)
+    assert !net_accepts(true, false, false, 60000.0)
+    assert !net_silent(10000.0)
+    assert net_silent(10001.0)
+    assert net_outranked(0.0, 2.0, 0.9, 1.0, 0.0, 0.1)
+    assert net_outranked(1.0, 1.0, 0.9, 1.0, 2.0, 0.1)
+    assert !net_outranked(1.0, 2.0, 0.5, 1.0, 2.0, 0.5)
+    assert !net_outranked(1.0, 2.0, 0.5, 0.0, 9.0, 0.9)
+}

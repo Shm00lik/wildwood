@@ -1,74 +1,65 @@
-// Online play: the host decides which inputs every tick used; every browser runs the same
-// deterministic Blood step. Guests replay their not-yet-confirmed inputs on top (prediction).
-// sim = {state() -> Float32Array view, step(inputs: Float32Array(144), humanMask)}
-export const SLOTS = 12, W = 12;
-const INPUT = 1, TICK = 2, SNAPSHOT = 3;
+// Glue for net.blood: copies messages and seat lists in and out of WebAssembly. The rules live there.
+// w = wasm exports; sp, N = the match state; send carries a message to another browser.
+const floatsAt = (w, ptr, n) => new Float32Array(w.memory.buffer, ptr, n);
+const alloc = (w, bytes) => w.blood_alloc(bytes, 16) >>> 0;
 
 // tick: where to carry on from, when a guest takes over from a host that left.
-export function hostNet(sim, send, tick = 0) {
-  const inputs = new Float32Array(SLOTS * W), peers = new Map();
-  let host = 0;
-  const mask = () => [...peers.values()].reduce((m, p) => m | 1 << p.slot, 1 << host);
-  const snapshot = (peer, slot) => { const s = sim.state(), m = new Float32Array(4 + s.length); m.set([SNAPSHOT, tick, slot, mask()]); m.set(s, 4); send(peer, m); };
+function hostNet(w, sp, N, send, tick = 0) {
+  const peers = new Map(), len = w.net_host_len();
+  const h = alloc(w, len * 4), input = alloc(w, 14 * 4), mine = alloc(w, 12 * 4), out = alloc(w, (4 + N) * 4);
+  w.net_host_start(h, len, tick);
   return {
-    get my() { return host; },
-    set my(slot) { inputs.fill(0, host * W, host * W + W); host = slot; },
-    join(peer, slot) { peers.set(peer, {slot, queue: [], ack: 0, stale: 0}); inputs.fill(0, slot * W, slot * W + W); snapshot(peer, slot); },
-    leave(peer) { peers.delete(peer); },
+    get my() { return floatsAt(w, h, 1)[0]; },
+    set my(slot) { w.net_host_seat(h, len, slot); },
+    join(peer, slot) {
+      this.leave(peer); peers.set(peer, slot);
+      const n = w.net_host_join(h, len, sp, N, slot, out, 4 + N);
+      send(peer, floatsAt(w, out, n).slice());
+    },
+    leave(peer) { if (peers.has(peer)) w.net_host_leave(h, len, peers.get(peer)); peers.delete(peer); },
     receive(peer, m) {
-      const p = peers.get(peer);
-      // Data from another machine: anything malformed or non-finite would poison the simulation.
-      if (!p || m.length !== W + 2 || m[0] !== INPUT || !m.every(Number.isFinite)) return;
-      p.queue.push(m.slice(1));
+      if (!peers.has(peer) || m.length !== 14) return;
+      floatsAt(w, input, 14).set(m); w.net_host_receive(h, len, peers.get(peer), input, 14);
     },
     step(own) {
-      for (const p of peers.values()) {
-        // Drop a backlog, but keep any button that was pressed in it.
-        while (p.queue.length > 6) { const old = p.queue.shift(), next = p.queue[0]; for (let i = 4; i < W; i++) next[i + 1] = Math.max(next[i + 1], old[i + 1]); }
-        const next = p.queue.shift(), at = p.slot * W;
-        if (next) { inputs.set(next.subarray(1), at); p.ack = next[0]; p.stale = 0; }
-        else if (++p.stale > 30) { inputs.fill(0, at, at + 2); inputs.fill(0, at + 4, at + W); }
-      }
-      inputs.set(own, host * W);
-      const humans = mask();
-      sim.step(inputs, humans); tick++;
-      const slots = [{slot: host, ack: 0}, ...peers.values()], m = new Float32Array(4 + slots.length * (W + 2));
-      m.set([TICK, tick, humans, slots.length]);
-      slots.forEach((p, i) => { const at = 4 + i * (W + 2); m[at] = p.slot; m[at + 1] = p.ack; m.set(inputs.subarray(p.slot * W, p.slot * W + W), at + 2); });
+      floatsAt(w, mine, 12).set(own);
+      const n = w.net_host_step(h, len, sp, N, mine, 12, out, 4 + N), m = floatsAt(w, out, n).slice();
       for (const peer of peers.keys()) send(peer, m);
     },
   };
 }
 
-export function guestNet(sim, send) {
-  const held = new Float32Array(SLOTS * W), ticks = new Map();
-  let confirmed = null, tick = 0, seq = 0, ack = 0, humans = 0, pending = [];
+function guestNet(w, sp, N, send) {
+  const len = w.net_guest_len(N);
+  const g = alloc(w, len * 4), inbox = alloc(w, (4 + N) * 4), mine = alloc(w, 12 * 4), out = alloc(w, 14 * 4);
+  w.net_guest_start(g, len);
+  const at = i => floatsAt(w, g, 3)[i];
   return {
-    my: 0,
-    get ready() { return !!confirmed; },
-    get tick() { return tick; },
-    get confirmed() { return confirmed; },
-    // A new host counts from where we are: anything still queued from the old one would be wrong.
-    newHost() { ticks.clear(); ack = 0; },
+    get my() { return at(0); },
+    get ready() { return at(1) === 1; },
+    get tick() { return at(2); },
+    get confirmed() { return floatsAt(w, g + 16 * 4, N); },
+    newHost() { w.net_guest_new_host(g, len); },
     receive(m) {
-      if (m[0] === SNAPSHOT) { [, tick, this.my, humans] = m; confirmed = m.slice(4); held.fill(0); for (const k of ticks.keys()) if (k <= tick) ticks.delete(k); sim.state().set(confirmed); }
-      else if (m[0] === TICK) ticks.set(m[1], m);
+      if (m.length > 4 + N) return;
+      floatsAt(w, inbox, m.length).set(m); w.net_guest_receive(g, len, sp, N, inbox, m.length);
     },
     step(own) {
-      const mine = new Float32Array(W + 2); mine[0] = INPUT; mine[1] = ++seq; mine.set(own, 2);
-      send(mine);
-      if (!confirmed) return;
-      pending.push(mine);
-      sim.state().set(confirmed);
-      for (let m; (m = ticks.get(tick + 1)); ) {
-        ticks.delete(++tick); humans = m[2];
-        for (let i = 0; i < m[3]; i++) { const at = 4 + i * (W + 2), slot = m[at]; held.set(m.subarray(at + 2, at + 2 + W), slot * W); if (slot === this.my) ack = m[at + 1]; }
-        sim.step(held, humans);
-      }
-      confirmed.set(sim.state());
-      // shortcut: at most one second of prediction; past that the connection is too slow to hide.
-      pending = pending.filter(p => p[1] > ack).slice(-60);
-      for (const p of pending) { held.set(p.subarray(2), this.my * W); sim.step(held, humans); }
+      floatsAt(w, mine, 12).set(own);
+      w.net_guest_step(g, len, sp, N, mine, 12, out, 14);
+      send(floatsAt(w, out, 14).slice());
     },
   };
+}
+
+// Runs fn(ptr, length) on a copy of a seat list (at most one per soldier, whatever a peer claims).
+function withSeats(w, list, fn) {
+  const n = Math.min(list.length, 12), ptr = alloc(w, 12);
+  new Uint8Array(w.memory.buffer, ptr, n).set(list.slice(0, n));
+  const result = fn(ptr, n); w.blood_free(ptr, 12); return result;
+}
+
+function seatText(w, seats, mine, mode) {
+  const out = alloc(w, 256), n = withSeats(w, seats, (p, len) => w.net_roster_text(p, len, mine, mode, out, 256));
+  const text = new TextDecoder().decode(new Uint8Array(w.memory.buffer, out, n)); w.blood_free(out, 256); return text;
 }

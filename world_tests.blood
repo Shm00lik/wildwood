@@ -1,0 +1,65 @@
+namespace shooter
+
+fn world_near(a: f64, b: f64) -> bool {
+    std.f64.copysign(a - b, 1.0) < 0.000001
+}
+
+test "scenery generator follows the page's old sequence" {
+    let rng: Vec<f64> = [7.0]
+    assert world_near(world_rnd(mut rng), 117649.0 / 2147483647.0)
+    assert rng[0] == 117649.0
+}
+
+test "spots are grouped by map cell, keeping their order" {
+    let spots: Vec<f64> = [1.0, 0.0, 1.0, 0.0, 1.0, 40.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 0.0, 2.0]
+    let mats: Vec<f32> = Vec.filled(48, 9.0)
+    let order: Vec<u32> = Vec.filled(3, 9)
+    let counts: Vec<u32> = Vec.filled(3, 0)
+    assert world_instances(spots, 32.0, mut mats, mut order, mut counts) == 2
+    assert counts[0] == 2 && counts[1] == 1
+    assert order[0] == 0 && order[1] == 2 && order[2] == 1
+    assert mats[16] == 2.0 && mats[21] == 2.0 && mats[29] == 3.0 && mats[31] == 1.0
+}
+
+test "leaf thinning keeps two quads in four and grows them about their middle" {
+    let a: Vec<f32> = Vec.filled(16, 0.0)
+    a[2] = 2.0
+    let out: Vec<f32> = Vec.filled(32, 0.0)
+    assert world_thin(a, 1, 1, mut out) == 2
+    assert out[2] == 2.0
+    assert out[18] > 2.41 && out[18] < 2.42
+    let index: Vec<u32> = Vec.filled(12, 0)
+    world_thin_index(4, mut index)
+    assert index[0] == 16 && index[5] == 19 && index[6] == 20
+}
+
+test "a foliage sheet is flipped and its holes take the average colour" {
+    let px: Vec<u8> = Vec.filled(1048576, 0)
+    px[0] = 100
+    px[3] = 255
+    let out: Vec<u8> = Vec.filled(1048576, 0)
+    world_spray_finish(px, mut out)
+    assert out[1046528] == 100 && out[1046531] == 255
+    assert out[0] == 100 && out[3] == 0
+}
+
+test "rain wraps to the top and an own shot is loudest" {
+    let drops: Vec<f64> = [1.0, 0.5, 2.0]
+    let lines: Vec<f32> = Vec.filled(6, 0.0)
+    world_rain(mut drops, 0.1, 0.0, 6.0, 0.0, mut lines)
+    assert world_near(drops[1], 16.6)
+    assert lines[0] == 1.0 && lines[2] == 2.0
+    let sound: Vec<f64> = Vec.filled(3, 0.0)
+    world_shot(0, 7.0, 0.0, mut sound)
+    assert world_near(sound[0], 0.2)
+    world_shot(1, 7.0, 0.0, mut sound)
+    assert sound[0] == 0.45 && sound[1] == 2200.0
+}
+
+test "distant cells thin out and vanish" {
+    let cells: Vec<f64> = [10.0, 0.0, 0.0, 10.0, 24.0, 100.0, 100.0, 0.0, 0.0, 1.0, 24.0, 100.0]
+    let out: Vec<u32> = Vec.filled(4, 7)
+    world_cull(cells, 0.0, 0.0, 0.0, 1.0, 1.0, mut out)
+    assert out[0] == 1 && out[1] == 100
+    assert out[2] == 0 && out[3] == 50
+}

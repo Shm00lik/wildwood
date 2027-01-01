@@ -1,0 +1,266 @@
+namespace shooter
+
+// How bodies, the held weapon and the camera move. JavaScript only applies these numbers to three.js.
+// State layouts (soldier: state[32 + i * 32], see main.blood) are caller-owned [f32] buffers.
+
+// Move `from` a fraction `k` of the way to `to`.
+fn approach(from: f32, to: f32, k: f32) -> f32 {
+    from + (to - from) * k
+}
+
+fn flag(on: bool) -> f32 {
+    if on { 1.0 } else { 0.0 }
+}
+
+// Soldier pose. In and out: 0-1 smoothed step x z, 2-3 last x z, 4 walk, 5 run, 6 crouch, 7 fall,
+// 8 hip turn, 9 stride phase. Out: 10 run clip weight, 11 lean pitch, 12 lean lift, 13 fallen arm spread,
+// 14 hip drop, 15-18 left thigh, left shin, right thigh, right shin, 19 back bend, 20 crouching,
+// 21 alive, 22 aim bend, 23-25 rifle offset from the neck, 26 rifle pitch.
+@export("anim_soldier")
+pub fn pose_soldier(mut p: [f32], s: [f32], unit: u32, dt: f32) {
+    let u: u64 = 32 + unit.to_u64() * 32
+    let t: f32 = s[0]
+    let alive: bool = s[u + 5] > 0.0
+    let speed: f32 = s[u + 19]
+    let yaw: f32 = s[u + 3]
+    let stance: f32 = s[u + 18]
+    let mx: f32 = approach(p[0], s[u] - p[2], 0.3)
+    let mz: f32 = approach(p[1], s[u + 2] - p[3], 0.3)
+    // Standing still must not underflow to zero: the stride keeps the direction last travelled.
+    if std.f32.abs(mx) + std.f32.abs(mz) > 0.00000000000000000001 {
+        p[0] = mx
+        p[1] = mz
+    }
+    p[2] = s[u]
+    p[3] = s[u + 2]
+    let ahead: f32 = -std.f32.sin(yaw) * p[0] - std.f32.cos(yaw) * p[1]
+    let side: f32 = std.f32.cos(yaw) * p[0] - std.f32.sin(yaw) * p[1]
+    let ease: f32 = std.f32.min(1.0, dt * 9.0)
+    let moving: bool = alive && speed > 0.3 && stance != 2.0
+    let fast: f32 = std.f32.clamp((speed - 2.0) / 2.5, 0.0, 1.0)
+    p[4] = approach(p[4], if moving { 1.0 - fast } else { 0.0 }, ease)
+    p[5] = approach(p[5], if moving { fast } else { 0.0 }, ease)
+    p[6] = approach(p[6], flag(alive && stance != 0.0), ease)
+    p[7] = if alive { 0.0 } else { std.f32.min(1.0, p[7] + dt * 2.2) }
+    // Feet point where they travel; moving backwards plays the stride in reverse.
+    let back: bool = ahead < -std.f32.abs(side) * 0.5
+    let heading: f32 = if moving { std.f32.atan2(if back { -side } else { side }, std.f32.abs(ahead) + 0.000001) } else { 0.0 }
+    p[8] = approach(p[8], std.f32.clamp(heading, -1.1, 1.1), ease)
+    let stride: f32 = p[9] + dt * (if back { -1.0 } else { 1.0 }) * std.f32.min(2.2, 0.55 + speed * 0.22)
+    p[9] = stride - std.f32.floor(stride)
+    p[10] = p[5] / std.f32.max(0.01, 1.0 - p[4])
+    // Death: tip over backwards around the feet.
+    let drop: f32 = p[7] * p[7]
+    p[11] = drop * 1.5
+    p[12] = drop * 0.16
+    p[13] = drop * 0.5
+    let c: f32 = p[6]
+    p[14] = 38.0 * c
+    p[15] = 1.35 * c
+    p[16] = -1.9 * c
+    p[17] = 0.45 * c
+    p[18] = -1.6 * c
+    p[19] = (if stance == 2.0 { 0.35 } else { -0.2 }) * c
+    p[20] = flag(c > 0.01)
+    p[21] = flag(alive)
+    // Rifle at the shoulder, kicking back just after a shot.
+    let pitch: f32 = std.f32.clamp(s[u + 4], -0.9, 0.9)
+    let age: f32 = t - s[u + 13]
+    let kick: f32 = if s[u + 13] > 0.0 && age >= 0.0 && age < 8.0 { 1.0 - age / 8.0 } else { 0.0 }
+    p[22] = pitch * 0.45
+    p[23] = 0.11
+    p[24] = std.f32.sin(pitch) * 0.12 - 0.11
+    p[25] = kick * 0.05 - 0.27
+    p[26] = pitch
+}
+
+// Two-bone reach: where the elbow goes so the hand lands on the target, bent towards the pole.
+// In: 0-2 shoulder, 3-5 elbow, 6-8 hand, 9-11 target, 12-14 pole direction. Out: 15-17 new elbow.
+@export("anim_elbow")
+pub fn place_elbow(mut r: [f32]) {
+    let a: f32 = dist(r[3] - r[0], r[4] - r[1], r[5] - r[2])
+    let b: f32 = dist(r[6] - r[3], r[7] - r[4], r[8] - r[5])
+    let tx: f32 = r[9] - r[0]
+    let ty: f32 = r[10] - r[1]
+    let tz: f32 = r[11] - r[2]
+    let far: f32 = dist(tx, ty, tz)
+    let d: f32 = std.f32.min(std.f32.max(far, 0.05), a + b - 0.001)
+    let n: f32 = if far > 0.0 { far } else { 1.0 }
+    let ax: f32 = tx / n
+    let ay: f32 = ty / n
+    let az: f32 = tz / n
+    let dot: f32 = r[12] * ax + r[13] * ay + r[14] * az
+    let px: f32 = r[12] - ax * dot
+    let py: f32 = r[13] - ay * dot
+    let pz: f32 = r[14] - az * dot
+    let pl: f32 = dist(px, py, pz)
+    let m: f32 = if pl > 0.0 { pl } else { 1.0 }
+    let along: f32 = (a * a + d * d - b * b) / (2.0 * d)
+    let out: f32 = std.f32.sqrt(std.f32.max(0.0, a * a - along * along)) / m
+    r[15] = ax * along + px * out + r[0]
+    r[16] = ay * along + py * out + r[1]
+    r[17] = az * along + pz * out + r[2]
+}
+
+fn dist(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+// Hand offset partway through a reload; keys are [progress, x, y, z] rows.
+fn path(mut v: [f32], at: u64, p: f32, keys: [f32]) {
+    let rows: u64 = keys.len() / 4
+    let b: u64 = loop (i: u64 = 1) {
+        if i < rows - 1 && keys[i * 4] < p {
+            continue(i + 1)
+        }
+        break i * 4
+    }
+    let a: u64 = b - 4
+    let f: f32 = std.f32.smoothstep(keys[a], keys[b], p)
+    v[at] = approach(keys[a + 1], keys[b + 1], f)
+    v[at + 1] = approach(keys[a + 2], keys[b + 2], f)
+    v[at + 2] = approach(keys[a + 3], keys[b + 3], f)
+}
+
+// The first-person weapon. In and out: 0 weapon in hand, 1 lowered amount, 2-3 last yaw pitch,
+// 4-5 sway, 6 sights, 7 sprint, 8 stride. Out: 9 rifle-hand offset (9-11), 12 bolt travel, 13 cartridge shown,
+// 14-16 off-hand offset (pistol), 17 magazine shown, 18 slide travel, 19 gun shown, 20-22 gun position,
+// 23-25 gun rotation, 26 scope shown.
+@export("anim_view")
+pub fn pose_view(mut v: [f32], s: [f32], unit: u32, yaw: f32, pitch: f32, bob: f32, dt: f32, zoomed: u32, show: u32) {
+    let me: u64 = 32 + unit.to_u64() * 32
+    let t: f32 = s[0]
+    let zoom: bool = zoomed != 0
+    let shown: bool = show != 0
+    let want: f32 = s[me + 7]
+    v[1] = if !shown { 1.0 } else if want != v[0] { std.f32.min(1.0, v[1] + dt * 9.0) } else { std.f32.max(0.0, v[1] - dt * 5.0) }
+    if v[1] == 1.0 {
+        v[0] = want
+    }
+    let i: f32 = v[0]
+    let rifle: bool = i == 0.0
+    let speed: f32 = s[me + 19]
+    let stance: f32 = s[me + 18]
+    let age: f32 = t - s[me + 13]
+    let p: f32 = if s[me + 11] > 0.0 && want == i { std.f32.clamp(1.0 - s[me + 11] / (if rifle { 140.0 } else { 70.0 }), 0.0, 1.0) } else { 0.0 }
+    let busy: bool = p != 0.0
+    v[6] = approach(v[6], flag(zoom && !busy), std.f32.min(1.0, dt * 14.0))
+    let sprint: bool = speed > 6.0 && stance == 0.0 && !zoom && !busy && !(age >= 0.0 && age < 20.0)
+    v[7] = approach(v[7], flag(sprint), std.f32.min(1.0, dt * 8.0))
+    v[8] = approach(v[8], if s[me + 17] == 0.0 && stance != 2.0 { std.f32.clamp(speed / 5.0, 0.0, 1.3) } else { 0.0 }, std.f32.min(1.0, dt * 8.0))
+    // The weapon trails a little behind the view.
+    let turn_y: f32 = std.f32.atan2(std.f32.sin(yaw - v[2]), std.f32.cos(yaw - v[2]))
+    let turn_p: f32 = pitch - v[3]
+    v[2] = yaw
+    v[3] = pitch
+    v[4] = approach(v[4], std.f32.clamp(turn_y * 0.5, -0.035, 0.035), std.f32.min(1.0, dt * 10.0))
+    v[5] = approach(v[5], std.f32.clamp(turn_p * 0.5, -0.03, 0.03), std.f32.min(1.0, dt * 10.0))
+    let fresh: bool = s[me + 13] > 0.0 && age >= 0.0 && age < 30.0
+    let kick: f32 = if !fresh { 0.0 } else if age < 2.0 { 0.6 + age * 0.2 } else { std.f32.exp(-(age - 2.0) / 5.0) }
+    let ads: f32 = v[6]
+    let run: f32 = v[7]
+    let loose: f32 = 1.0 - ads * 0.85
+    let breathe: f32 = std.f32.sin(t / 55.0) * 0.0022 * loose
+    let reloading: f32 = std.f32.smoothstep(0.0, 0.14, p) - std.f32.smoothstep(0.86, 1.0, p)
+
+    // Working the rifle's bolt after a shot, or holding it open to feed cartridges.
+    let cycle: f32 = if rifle && !busy && s[me + 13] > 0.0 && age >= 12.0 && age < 50.0 && s[me + 8] > 0.0 { (age - 12.0) / 38.0 } else { 0.0 }
+    let reach: f32 = std.f32.smoothstep(0.0, 0.25, cycle) - std.f32.smoothstep(0.75, 1.0, cycle)
+    let pull: f32 = std.f32.smoothstep(0.25, 0.45, cycle) - std.f32.smoothstep(0.55, 0.75, cycle)
+    v[9] = 0.012 * reach
+    v[10] = 0.035 * reach
+    v[11] = -0.05 * reach + 0.072 * pull
+    if busy && rifle {
+        let keys: [f32; 48] = [
+            0.0, 0.0, 0.0, 0.0, 0.1, 0.012, 0.035, -0.05, 0.2, 0.012, 0.035, 0.022, 0.32, 0.09, -0.17, 0.06,
+            0.44, -0.004, 0.082, -0.07, 0.51, -0.004, 0.058, -0.072, 0.6, 0.09, -0.17, 0.06, 0.7, -0.004, 0.082, -0.07,
+            0.77, -0.004, 0.056, -0.072, 0.85, 0.012, 0.035, 0.022, 0.92, 0.012, 0.035, -0.05, 1.0, 0.0, 0.0, 0.0,
+        ]
+        path(mut v, 9, p, keys)
+    }
+    v[12] = if rifle && busy { 0.072 * (std.f32.smoothstep(0.1, 0.2, p) - std.f32.smoothstep(0.85, 0.92, p)) } else { 0.072 * pull }
+    v[13] = flag(rifle && ((p > 0.32 && p < 0.5) || (p > 0.6 && p < 0.76)))
+    v[14] = 0.0
+    v[15] = 0.0
+    v[16] = 0.0
+    if busy && !rifle {
+        let keys: [f32; 32] = [
+            0.0, 0.0, 0.0, 0.0, 0.14, -0.012, -0.06, 0.0, 0.34, -0.05, -0.28, 0.06, 0.56, 0.028, -0.055, -0.04,
+            0.66, 0.028, -0.008, -0.04, 0.73, 0.028, -0.022, -0.04, 0.9, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ]
+        path(mut v, 14, p, keys)
+    }
+    // 0.29999: tick 49 of 70 is exactly 0.3, which f32 would round out.
+    v[17] = flag(i == 1.0 && p > 0.29999 && p < 0.68)
+    let empty: bool = i == 1.0 && s[me + 9] <= 0.0 && !(p > 0.82)
+    v[18] = if i == 1.0 && fresh && age < 7.0 { 0.035 * (1.0 - age / 7.0) } else if empty { 0.03 } else { 0.0 }
+
+    v[19] = flag(shown && !(rifle && ads > 0.6))
+    let step: f32 = v[8] * loose * (1.0 + run)
+    let bob_x: f32 = std.f32.cos(bob / 2.0) * 0.014 * step
+    let bob_y: f32 = -std.f32.abs(std.f32.sin(bob / 2.0)) * 0.014 * step
+    v[20] = approach(if rifle { 0.15 } else { 0.11 }, 0.0, ads) + bob_x + v[4] * loose - run * (if rifle { 0.08 } else { 0.02 }) - reloading * (if rifle { 0.05 } else { 0.045 })
+    v[21] = approach(if rifle { -0.175 } else { -0.14 }, if rifle { -0.12 } else { -0.064 }, ads) + bob_y + breathe - v[5] * loose - v[1] * 0.3 + kick * 0.012 * loose - run * (if rifle { 0.025 } else { 0.03 }) + reloading * (if rifle { 0.01 } else { 0.025 })
+    v[22] = approach(if rifle { -0.66 } else { -0.46 }, if rifle { -0.6 } else { -0.52 }, ads) + kick * (if rifle { 0.085 } else { 0.045 }) * (1.0 - ads * 0.4)
+    v[23] = kick * (if rifle { 0.11 } else { 0.3 }) * (1.0 - ads * 0.55) - v[1] * 0.9 + run * (if rifle { -0.2 } else { 0.55 }) + reloading * (if rifle { 0.14 } else { 0.4 }) - v[5] * 1.5 * loose
+    v[24] = approach(if rifle { 0.085 } else { 0.07 }, 0.0, ads) + v[4] * 1.5 * loose + run * (if rifle { 0.75 } else { 0.25 })
+    v[25] = -v[4] * 2.0 + bob_x * 2.0 + run * (if rifle { 0.25 } else { 0.0 }) + reloading * (if rifle { 0.4 } else { -0.45 }) - reach * 0.08
+    v[26] = flag(shown && rifle && ads > 0.6)
+}
+
+// The camera. In and out: 0 eye height, 1 stride, 2 field of view, 3 last shot seen, 4 recoil.
+// Out: 5-7 position, 8-10 rotation (YXZ), 11 orbiting (look at the middle of the map instead).
+// `mine` = a person is playing; `orbit` is the menu camera's angle; `jx`, `jy` are random in -0.5..0.5.
+@export("anim_camera")
+pub fn pose_camera(mut c: [f32], s: [f32], unit: u32, mine: u32, orbit: f32, yaw: f32, pitch: f32, dt: f32, zoomed: u32, quake: f32, jx: f32, jy: f32) {
+    let me: u64 = 32 + unit.to_u64() * 32
+    let alive: bool = s[me + 5] > 0.0
+    c[11] = 0.0
+    if mine == 0 {
+        c[5] = std.f32.sin(orbit) * 30.0
+        c[6] = 15.0
+        c[7] = std.f32.cos(orbit) * 30.0
+        c[2] = 60.0
+        c[11] = 1.0
+        return
+    }
+    // Out of a royale: watch whoever is still standing.
+    if s[15] == 2.0 && !alive {
+        for i in 0..12 {
+            let w: u64 = 32 + i * 32
+            if s[w + 5] > 0.0 {
+                let a: f32 = s[w + 3]
+                c[5] = s[w] + std.f32.sin(a) * 3.5
+                c[6] = s[w + 1] + 2.6
+                c[7] = s[w + 2] + std.f32.cos(a) * 3.5
+                c[8] = -0.2
+                c[9] = a
+                c[10] = 0.0
+                c[2] = 74.0
+                return
+            }
+        }
+    }
+    let shot: f32 = s[me + 13]
+    if shot > c[3] + 5.0 || shot < c[3] - 600.0 {
+        if shot > 0.0 {
+            c[4] += if s[me + 7] != 0.0 { 0.022 } else { 0.06 }
+        }
+        c[3] = shot
+    }
+    let speed: f32 = s[me + 19]
+    let stance: f32 = s[me + 18]
+    if speed > 0.3 && s[me + 17] == 0.0 && stance != 2.0 {
+        // Every use of the stride repeats each 4 pi, so wrapping keeps f32 exact in long matches.
+        c[1] = std.f32.rem_euclid(c[1] + dt * speed * 2.1, 2.0 * std.f32.TAU)
+    }
+    c[0] = approach(c[0], if !alive { 0.4 } else if stance == 0.0 { 1.62 } else { 1.05 }, 0.25)
+    c[5] = s[me]
+    c[6] = s[me + 1] + c[0] + std.f32.sin(c[1]) * 0.035
+    c[7] = s[me + 2]
+    c[8] = pitch + c[4] + jx * quake * 0.08
+    c[9] = yaw + jy * quake * 0.08
+    c[10] = if !alive { 0.5 } else if stance == 2.0 { 0.07 } else { 0.0 }
+    let fov: f32 = if zoomed != 0 { if s[me + 7] != 0.0 { 55.0 } else { 28.0 } } else if stance == 2.0 || speed > 6.0 { 82.0 } else { 74.0 }
+    c[2] = approach(c[2], fov, 0.25)
+}

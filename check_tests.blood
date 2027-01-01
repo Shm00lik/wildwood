@@ -1,0 +1,100 @@
+namespace shooter
+
+// Bot matches in every mode finish sensibly, stay on the map and replay identically;
+// a client that replays from a snapshot (as online play does) lands on the same state.
+
+fn bots(mode: u32) {
+    let a: Vec<f32> = Vec.filled(T0 + SIDE * SIDE, 0.0)
+    let b: Vec<f32> = Vec.filled(a.len(), 0.0)
+    let input: Vec<f32> = Vec.filled(144, 0.0)
+    new_match(mut a, 7, 14400, mode, 6)
+    new_match(mut b, 7, 14400, mode, 6)
+    let kills: f32 = 0.0
+    let held: u64 = 0
+    let won: f32 = -1.0
+    for _ in 0..12000 {
+        advance(mut a, input.view_of(), 0)
+        advance(mut b, input.view_of(), 0)
+        let total: f32 = 0.0
+        for i in 0..UNITS {
+            let u: u64 = U0 + i * US
+            assert a[u + 1] > -2.5 && a[u + 1] < 12.0 && std.f32.abs(a[u]) <= 46.0 && std.f32.abs(a[u + 2]) <= 46.0
+            total += a[u + 20]
+        }
+        kills = std.num.max(kills, total)
+        if a[14] > 0.0 {
+            held += 1
+        }
+        if mode == 2 && a[6] > 0.0 {
+            won = a[22]
+            break
+        }
+    }
+    assert same(a, b)
+    assert finite(a)
+    // Somebody fights.
+    assert kills > 3.0
+    if mode == 1 {
+        assert held > 4000
+    }
+    if mode == 2 {
+        // A royale needs a winner, neither at once nor never.
+        assert won >= 0.0 && a[0] > 3600.0 && a[0] < 11000.0
+    }
+}
+
+test "bots: team deathmatch" {
+    bots(0)
+}
+
+test "bots: moving zone" {
+    bots(1)
+}
+
+test "bots: battle royale" {
+    bots(2)
+}
+
+test "bots: free for all" {
+    bots(3)
+}
+
+// Two humans with scripted inputs.
+fn script(mut input: Vec<f32>, t: u64) {
+    for i in 0..144 {
+        input[i] = 0.0
+    }
+    input[1] = 1.0
+    input[2] = t.to_f32() / 90.0
+    input[4] = if t % 20 < 2 { 1.0 } else { 0.0 }
+    input[6] = 1.0
+    input[7] = if t % 70 == 0 { 1.0 } else { 0.0 }
+    input[10] = if t == 50 { 1.0 } else { 0.0 }
+    input[72] = 1.0
+    input[74] = 3.0
+    input[76] = 1.0
+    input[80] = 1.0
+}
+
+test "a late joiner copies the state and replays the same inputs" {
+    let host: Vec<f32> = Vec.filled(T0 + SIDE * SIDE, 0.0)
+    let guest: Vec<f32> = Vec.filled(host.len(), 0.0)
+    let input: Vec<f32> = Vec.filled(144, 0.0)
+    new_match(mut host, 3, 0, 0, 4)
+    new_match(mut guest, 99, 0, 0, 1)
+    for t in 0..900 {
+        if t == 300 {
+            for i in 0..host.len() {
+                guest[i] = host[i]
+            }
+        }
+        script(mut input, t)
+        advance(mut host, input.view_of(), 65)
+        if t >= 300 {
+            advance(mut guest, input.view_of(), 65)
+        }
+    }
+    assert same(host, guest)
+    // Human input moves soldier 0.
+    assert len(host[32], host[34] - 40.0) > 3.0
+}
