@@ -124,7 +124,7 @@ test "golden: effects over a running match" {
     let noise: Vec<f32> = Vec.filled(1000, 0.0)
     world_noise(mut rng, mut noise)
     world_sum32(mut h, noise)
-    assert h == 13928183700243358260
+    assert h == 15916891570262936379
 }
 
 test "golden: soldier poses, weapon, camera and elbow over a played match" {

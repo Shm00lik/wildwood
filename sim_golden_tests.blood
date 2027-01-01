@@ -49,9 +49,9 @@ test "golden: moving zone" {
 }
 
 test "golden: battle royale" {
-    assert sim_play(2) == 10189225755373260699
+    assert sim_play(2) == 5779007113122848095
 }
 
 test "golden: free for all" {
-    assert sim_play(3) == 5438869247741878965
+    assert sim_play(3) == 10554827556725383025
 }

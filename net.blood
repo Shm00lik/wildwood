@@ -18,6 +18,47 @@ const INPUT_LEN: u64 = 14
 const TICK_LEN: u64 = 172
 const EXACT: f32 = 16777216.0
 
+// Where a soldier faces, until the first input says otherwise (zero would turn them north).
+fn face(mut held: [f32], s: [f32], slot: u64) {
+    held[slot * W + 2] = s[U0 + slot * US + 3]
+    held[slot * W + 3] = s[U0 + slot * US + 4]
+}
+
+fn within(v: f32, low: f32, high: f32) -> bool {
+    v >= low && v <= high
+}
+
+// Data from another machine: a non-finite or huge number would poison the simulation.
+fn bounded(m: [f32]) -> bool {
+    for i in 0..m.len() {
+        if !within(m[i], -EXACT, EXACT) {
+            return false
+        }
+    }
+    true
+}
+
+// A snapshot from another machine: the numbers that become indices must be in range, or the step traps.
+fn sound(s: [f32]) -> bool {
+    // s[1] is the dice (rand promises its range), s[5] the prop count.
+    let header: bool = within(s[1], 0.0, 65537.0) && within(s[5], 0.0, PROPS.to_f32()) && within(s[15], 0.0, 3.0) && within(s[19], 1.0, 6.0)
+    if !header || !bounded(s) {
+        return false
+    }
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        if !within(s[u + 6], 0.0, 11.0) || !within(s[u + 7], 0.0, 1.0) {
+            return false
+        }
+    }
+    for i in 0..NADES {
+        if !within(s[G0 + i * GS + 7], 0.0, 11.0) {
+            return false
+        }
+    }
+    true
+}
+
 // Host buffer: 0 host slot, 1 tick, 4..148 inputs, then per slot: present, ack, stale, queued, 6 x (seq, inputs).
 const H_IN: u64 = 4
 const H_PEERS: u64 = 148
@@ -87,6 +128,7 @@ pub fn net_host_join(mut h: [f32], s: [f32], slot: u32, mut out: [f32]) -> u32 {
     for k in 0..W {
         h[H_IN + slot.to_u64() * W + k] = 0.0
     }
+    face(mut h[H_IN..H_PEERS], s, slot.to_u64())
     out[0] = SNAPSHOT
     out[1] = h[1]
     out[2] = slot.to_f32()
@@ -108,11 +150,9 @@ pub fn net_host_receive(mut h: [f32], slot: u32, m: [f32]) {
     if slot.to_u64() >= SLOTS || m.len() != INPUT_LEN || m[0] != INPUT {
         return
     }
-    for i in 0..m.len() {
-        // Bounded too: an input near the float limit overflows in the movement code and turns into NaN.
-        if !std.f32.is_finite(m[i]) || std.f32.abs(m[i]) > EXACT {
-            return
-        }
+    // Bounded, not only finite: an input near the float limit overflows in the movement code and turns into NaN.
+    if !bounded(m) {
+        return
     }
     let p: u64 = H_PEERS + slot.to_u64() * PEER
     if h[p] != 1.0 {
@@ -221,7 +261,7 @@ pub fn net_guest_receive(mut g: [f32], mut s: [f32], m: [f32]) {
     }
     let held: u64 = G_STATE + s.len()
     if m[0] == SNAPSHOT {
-        if m.len() != 4 + s.len() || !small(m[2], SLOTS) {
+        if m.len() != 4 + s.len() || !small(m[2], SLOTS) || !small(m[3], 4096) || !sound(m[4..m.len()]) {
             return
         }
         g[0] = m[2]
@@ -235,8 +275,11 @@ pub fn net_guest_receive(mut g: [f32], mut s: [f32], m: [f32]) {
         for i in 0..HELD {
             g[held + i] = 0.0
         }
+        for slot in 0..SLOTS {
+            face(mut g[held..held + HELD], s, slot)
+        }
     } else if m[0] == TICK {
-        if !small(m[3], SLOTS + 1) || m.len() != 4 + m[3].to_u64() * INPUT_LEN {
+        if !small(m[3], SLOTS + 1) || m.len() != 4 + m[3].to_u64() * INPUT_LEN || !small(m[2], 4096) || !bounded(m) {
             return
         }
         for i in 0..m[3].to_u64() {
@@ -315,13 +358,24 @@ pub fn net_guest_step(mut g: [f32], mut s: [f32], own: [f32], mut out: [f32]) {
 
 // ---- The lobby: who sits where, who hosts. Seats 0-5 are blue, 6-11 red.
 
-/// The next free seat, filling the teams evenly; 12 when full. `side`: 0 blue, 1 red, 2 either.
+/// The next free seat, on the emptier team if either will do; 12 when full. `side`: 0 blue, 1 red, 2 either.
 @export("net_free")
 pub fn net_free(s: [f32], taken: [u8], running: bool, side: u32) -> u32 ensures { r => r <= 12 } {
     let size: u32 = if running { s[19].to_u32() } else { 6 }
-    for i in 0..SLOTS.to_u32() {
-        let seat: u32 = i / 2 + i % 2 * 6
-        if seat % 6 < size && (side == 2 || seat / 6 == side) {
+    let blue: u64 = 0
+    let red: u64 = 0
+    for k in 0..taken.len() {
+        if taken[k] < 6 {
+            blue += 1
+        } else {
+            red += 1
+        }
+    }
+    let first: u32 = if side < 2 { side } else if red < blue { 1 } else { 0 }
+    let teams: u32 = if side == 2 { 2 } else { 1 }
+    for t in 0..teams {
+        for place in 0..size {
+            let seat: u32 = (first + t) % 2 * 6 + place
             let used: bool = false
             for k in 0..taken.len() {
                 if taken[k].to_u32() == seat {
@@ -409,10 +463,27 @@ pub fn net_silent(quiet_ms: f64) -> bool {
     quiet_ms > 10000.0
 }
 
+// Time we slept through (a suspended laptop, a phone in a pocket) is not the host being silent.
+@export("net_heard")
+pub fn net_heard(heard: f64, since_tick: f64, now: f64) -> f64 {
+    if since_tick > 1000.0 { now } else { heard }
+}
+
+// Still hearing from the other side. A host whose guests still play with it gives way to nobody, and
+// those guests tell a rival so: a peer that only lost its own connection cannot take the room with it.
+@export("net_followed")
+pub fn net_followed(quiet_ms: f64) -> bool {
+    quiet_ms < 3000.0
+}
+
 // Two browsers can each think they host (a stall, a dropped link). The newer, then bigger, room wins.
+// A claim no real room could make is ignored: one message with a huge number must not unseat the host.
+// shortcut: a peer can still claim a plausible newer room; stopping that needs signed host changes.
 @export("net_outranked")
 pub fn net_outranked(epoch: f64, size: f64, nonce: f64, their_epoch: f64, their_size: f64, their_nonce: f64) -> bool {
-    if epoch != their_epoch {
+    if !(their_epoch <= epoch + 16.0 && their_size <= 12.0) {
+        false
+    } else if epoch != their_epoch {
         their_epoch > epoch
     } else if size != their_size {
         their_size > size

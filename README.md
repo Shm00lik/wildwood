@@ -41,6 +41,11 @@ Needs Blood 0.0.28, `wasm-ld` (set `BLOOD_WASM_LD` if it is not on your path), a
 blood build . --target wasm32-unknown-unknown --emit cdylib -o shooter.wasm
 blood run tools/build.blood   # writes index.html
 blood run tools/check.blood   # bot matches, replay, network and logic tests
+node e2e/run.mjs              # the built game in real Edge and Chrome (Windows, needs internet, about 15 min)
+node e2e/online.mjs           # several players in real browsers, joins, drops and hostile messages
+node e2e/fail.mjs             # blocked downloads, phones, lost graphics and other failures
+node tools/wasm_check.mjs     # the browser build gives the same matches as the tested native one
+blood run tools/mutate.blood -- main.blood   # breaks one line at a time to find untested code (slow)
 node serve.mjs                # http://127.0.0.1:8765
 ```
 

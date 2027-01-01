@@ -585,6 +585,10 @@ impl verify.Model<u32, NetMove> for NetLobby {
             if to < 12 && ((mask >> to) & 1 == 1 || to % 6 >= size || side < 2 && to / 6 != side) {
                 broken.push(verify.FailureId.invariant("join", .Custom("a new seat is free, in play and on the side asked")))
             }
+            // Either side will do: the emptier one, unless it has no seat left.
+            if side == 2 && to < 12 && net_team(mask, to / 6) > net_team(mask, 1 - to / 6) && net_team(mask, 1 - to / 6) < size {
+                broken.push(verify.FailureId.invariant("join", .Custom("a newcomer joins the emptier team")))
+            }
         }
     }
 }
@@ -706,4 +710,208 @@ test "net lobby: the roster names every player once, for every seating" {
     let one: Vec<u8> = [0]
     assert net_roster_text(one.view_of(), 0, 0, mut small) == 4
     assert small[0] == 66 && small[3] == 101
+}
+
+test "net lobby: after leaves a newcomer joins the emptier team" {
+    let s = net_sized(4)
+    // 4 v 1: blue has the lower free seats nowhere, red is short.
+    let blue_heavy: Vec<u8> = [0, 1, 2, 3, 6]
+    assert net_free(s.view_of(), blue_heavy.view_of(), true, 2) == 7
+    // Blue left: 1 v 3, although red has a free seat of a lower rank too.
+    let red_heavy: Vec<u8> = [0, 7, 8, 9]
+    assert net_free(s.view_of(), red_heavy.view_of(), true, 2) == 1
+    // Even teams: blue first, as before.
+    let even: Vec<u8> = [1, 7]
+    assert net_free(s.view_of(), even.view_of(), true, 2) == 0
+}
+
+test "net host: a soldier keeps facing its way until the first input arrives" {
+    let s = world(1, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    net_host_start(mut h, 0.0)
+    // Red spawns facing the other way from zero.
+    let u: u64 = U0 + 6 * US
+    s[u + 4] = 0.25
+    let yaw: f32 = s[u + 3]
+    assert yaw != 0.0
+    net_host_join(mut h, s.view_of(), 6, mut out)
+    net_host_step(mut h, mut s, own.view_of(), mut out)
+    assert out[18] == 6.0
+    assert out[22] == yaw && out[23] == 0.25
+    assert s[u + 3] == yaw
+}
+
+test "net guest: others keep facing their way before the first tick arrives" {
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 0.0)
+    net_host_join(mut h, s.view_of(), 7, mut out)
+    // The host in seat 0, this guest in seat 6 and another in seat 7 are all people.
+    let n: u64 = net_host_join(mut h, s.view_of(), 6, mut out).to_u64()
+    let yaw: f32 = s[U0 + 7 * US + 3]
+    assert yaw != 0.0
+    net_guest_receive(mut g, mut s, out.view_of()[0..n])
+    own[2] = s[U0 + 6 * US + 3]
+    net_guest_step(mut g, mut s, own.view_of(), mut up)
+    assert s[U0 + 7 * US + 3] == yaw
+}
+
+test "net host: a player who left is not heard, and the next one in the seat starts clean" {
+    let s = world(1, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 0.0)
+    net_host_join(mut h, s.view_of(), 6, mut out)
+    up[0] = 1.0
+    up[1] = 500.0
+    up[6] = 1.0
+    net_host_receive(mut h, 6, up.view_of())
+    net_host_leave(mut h, 6)
+    let before: Vec<f32> = h.clone()
+    net_host_receive(mut h, 6, up.view_of())
+    assert same(before, h)
+    net_host_join(mut h, s.view_of(), 6, mut out)
+    net_host_step(mut h, mut s, own.view_of(), mut out)
+    // No queued input, no acknowledgement and no held trigger from the one before.
+    assert out[19] == 0.0 && out[24] == 0.0
+}
+
+// A snapshot of a two-person match, as the host would send it: seats 0 and 6 to the one in seat 6.
+fn net_snapshot() -> Vec<f32> {
+    let m: Vec<f32> = [3.0, 0.0, 6.0, 65.0]
+    let s = world(1, 4)
+    for i in 0..s.len() {
+        m.push(s[i])
+    }
+    m
+}
+
+test "net guest: a snapshot with impossible numbers is refused whole" {
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    let good = net_snapshot()
+    // (place in the message, value): the mask, the dice, prop count, mode, size, a team, a weapon,
+    // a grenade's owner, then numbers no state holds.
+    let bad: Vec<Vec<f32>> = [
+        [3.0, -1.0], [3.0, std.f32.NAN], [5.0, -5.0], [9.0, 701.0], [9.0, -1.0], [19.0, 4.0], [23.0, 0.0], [23.0, 7.0],
+        [(4 + U0 + 6).to_f32(), 12.0], [(4 + U0 + 7).to_f32(), 2.0], [(4 + G0 + 7).to_f32(), 12.0],
+        [(4 + U0).to_f32(), std.f32.NAN], [(4 + T0).to_f32(), std.f32.INFINITY], [(4 + U0 + 2).to_f32(), 100000000.0],
+    ]
+    for i in 0..bad.len() {
+        let m = good.clone()
+        m[bad[i][0].to_u64()] = bad[i][1]
+        net_guest_receive(mut g, mut s, m.view_of())
+        assert g[1] == 0.0
+        assert same(s, world(1, 4))
+    }
+    net_guest_receive(mut g, mut s, good.view_of())
+    assert g[1] == 1.0
+}
+
+@timeout(ms: 120000)
+test "net guest: whatever a snapshot holds, playing it does not trap" {
+    let good = net_snapshot()
+    let seen = verify.ReachTracker.new()
+    seen.expect(.Sometimes, "accepted")
+    seen.expect(.Sometimes, "refused")
+    verify.property(seed: 31, trials: 300) { mut t =>
+        let s = world(1, 4)
+        let g = buffer(net_guest_len(N.to_u32()).to_u64())
+        let own = buffer(12)
+        let up = buffer(14)
+        let m = good.clone()
+        for _n in 0..1 + t.pick(6) {
+            // Header and soldiers mostly: that is where the indices live.
+            let at: u64 = 4 + (if t.pick(4) == 0 { t.pick(N) } else { t.pick(P0) })
+            m[at] = if t.pick(2) == 0 { net_draw_junk(mut t) } else { t.pick(16000000).to_f32() - 100.0 }
+        }
+        net_guest_receive(mut g, mut s, m.view_of())
+        seen.sometimes("accepted", g[1] == 1.0)
+        seen.sometimes("refused", g[1] == 0.0)
+        for _tick in 0..5 {
+            net_draw_own(mut own, mut t)
+            net_guest_step(mut g, mut s, own.view_of(), mut up)
+        }
+        finite(s)
+    }
+    seen.assert_all()
+}
+
+test "net guest: a tick with impossible inputs or seats mask is dropped whole" {
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    let m = buffer(4 + 14)
+    m[0] = 2.0
+    m[1] = 1.0
+    m[3] = 1.0
+    for at in [2u64, 5, 6, 8] {
+        for bad in [std.f32.NAN, std.f32.INFINITY, 100000000.0] {
+            let broken = m.clone()
+            broken[at] = bad
+            net_guest_receive(mut g, mut s, broken.view_of())
+            assert same(g, buffer(g.len()))
+        }
+    }
+}
+
+// A match long enough for counters to run down and rounds to restart must still pass the guest's checks.
+@timeout(ms: 120000)
+test "net guest: every snapshot of a long match is accepted" {
+    for mode in 0..4u32 {
+        let s: Vec<f32> = Vec.filled(N, 0.0)
+        new_match(mut s, 40 + mode, 600, mode, 6)
+        let h = buffer(net_host_len().to_u64())
+        let out = buffer(4 + N)
+        let own = buffer(12)
+        let g = buffer(net_guest_len(N.to_u32()).to_u64())
+        net_host_start(mut h, 0.0)
+        for now in 0..2400u64 {
+            own[1] = 1.0
+            own[2] = now.to_f32() / 90.0
+            own[4] = if now % 40 < 2 { 1.0 } else { 0.0 }
+            own[10] = if now % 300 == 0 { 1.0 } else { 0.0 }
+            net_host_step(mut h, mut s, own.view_of(), mut out)
+            if now % 100 == 99 {
+                let n: u64 = net_host_join(mut h, s.view_of(), 6, mut out).to_u64()
+                net_guest_start(mut g)
+                let mine: Vec<f32> = s.clone()
+                net_guest_receive(mut g, mut mine, out.view_of()[0..n])
+                assert g[1] == 1.0
+                net_host_leave(mut h, 6)
+            }
+        }
+    }
+}
+
+test "net lobby: time a guest slept through does not count as the host being silent" {
+    // Ticking normally: the silence adds up.
+    assert net_heard(1000.0, 16.0, 20000.0) == 1000.0
+    assert net_heard(1000.0, 1000.0, 20000.0) == 1000.0
+    // Fifteen seconds without a tick of our own: start counting again.
+    assert net_heard(1000.0, 15000.0, 20000.0) == 20000.0
+    assert !net_silent(20000.0 - net_heard(1000.0, 15000.0, 20000.0))
+}
+
+test "net lobby: a guest counts as following only while it was heard lately" {
+    assert net_followed(0.0)
+    assert net_followed(2999.0)
+    assert !net_followed(3000.0)
+    assert !net_followed(std.f64.INFINITY)
+}
+
+test "net lobby: a claim no real room could make does not unseat the host" {
+    assert !net_outranked(0.0, 1.0, 0.5, 100000000000000000000.0, 1.0, 0.5)
+    assert !net_outranked(0.0, 1.0, 0.5, std.f64.INFINITY, 1.0, 0.5)
+    assert !net_outranked(0.0, 1.0, 0.5, std.f64.NAN, 99.0, 0.9)
+    assert !net_outranked(0.0, 1.0, 0.5, 0.0, 1000.0, 0.5)
+    // Several takeovers while we stalled are still believed.
+    assert net_outranked(0.0, 1.0, 0.5, 16.0, 1.0, 0.5)
 }

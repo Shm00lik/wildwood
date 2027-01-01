@@ -215,6 +215,11 @@ fn spawn(mut s: [f32], i: u64) requires i < UNITS {
         s[u + 3] = if s[u + 6] == 0.0 { 0.0 } else { PI }
     }
     s[u + 1] = ground(s, s[u], s[u + 2])
+    // A spot inside a trunk or rock is pushed out of it; repeated, as the way out can lead into a neighbour.
+    for _ in 0..8 {
+        walk(mut s, u, 0.0, 0.0)
+        s[u + 1] = ground(s, s[u], s[u + 2])
+    }
     for k in 4..6 {
         s[u + k] = 0.0
     }
@@ -625,6 +630,10 @@ fn bot(mut s: [f32], i: u64, humans: u32) requires i < UNITS {
     // Under fire, face the shooter even while running for the zone.
     if seen {
         want = std.f32.atan2(s[u] - s[u + 25], s[u + 2] - s[u + 26])
+    }
+    // A seat a person left can hold a heading too large for f32 to turn by small steps.
+    if std.f32.abs(s[u + 3]) > 1000.0 {
+        s[u + 3] = 0.0
     }
     let turn: f32 = want - s[u + 3]
     turn -= std.f32.floor((turn + PI) / (PI * 2.0)) * PI * 2.0

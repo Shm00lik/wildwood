@@ -63,7 +63,8 @@ test "spawns: teams face each other, royale starts on the rim facing out" {
                 assert (s[u + 2] > 0.0) == (i < 6)
             } else {
                 assert s[u + 6] == i.to_f32()
-                assert sim_close(len(s[u], s[u + 2]), if mode == 2 { 43.0 } else { 36.0 })
+                // On the ring, or just off it where a rock or trunk was in the way.
+                assert std.f32.abs(len(s[u], s[u + 2]) - (if mode == 2 { 43.0 } else { 36.0 })) < 2.5
                 let facing: f32 = -std.f32.sin(s[u + 3]) * s[u] - std.f32.cos(s[u + 3]) * s[u + 2]
                 assert (facing > 0.0) == (mode == 2)
             }

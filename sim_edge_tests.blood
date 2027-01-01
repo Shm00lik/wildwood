@@ -1,0 +1,217 @@
+namespace shooter
+
+// Fresh kits, starting places, grenade slots and the other corners the rule tests pass by.
+
+test "coming back wipes everything carried over from the last life, and keeps the score" {
+    let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    new_match(mut s, 7, 0, 0, 6)
+    let u: u64 = U0 + 7 * US
+    for k in 0..US {
+        if k != 6 {
+            s[u + k] = 3.0
+        }
+    }
+    spawn(mut s, 7)
+    for (from, to) in [(4u64, 4u64), (7, 7), (10, 12), (17, 19), (22, 23), (25, 29)] {
+        for k in from..=to {
+            assert s[u + k] == 0.0
+        }
+    }
+    assert s[u + 5] == 100.0 && s[u + 8] == 5.0 && s[u + 9] == 12.0 && s[u + 24] == 2.0
+    // Shot, tracer, kills, deaths and the hit stamps the HUD reads.
+    for k in [13u64, 14, 15, 16, 20, 21, 30, 31] {
+        assert s[u + k] == 3.0
+    }
+    assert s[u + 3] == PI && s[u + 2] < -36.0
+}
+
+test "solo starts are spread evenly round the ring, whatever the number of players" {
+    for mode in [2u32, 3] {
+        for size in 1u32..7 {
+            let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+            new_match(mut s, 31 + size, 0, mode, size)
+            for i in 0..UNITS {
+                if !playing(s, i) {
+                    assert s[U0 + i * US + 5] == 0.0
+                    continue
+                }
+                let u: u64 = U0 + i * US
+                let place: f32 = (i % 6).to_f32() / size.to_f32() * PI * 2.0 + (i / 6).to_f32() * PI / size.to_f32()
+                // How far past its place, in the range -pi..pi.
+                let past: f32 = std.f32.atan2(s[u + 2], s[u]) - place
+                past = std.f32.atan2(std.f32.sin(past), std.f32.cos(past))
+                // Up to 0.3 of jitter, and a push out of a rock moves it a little more.
+                assert past > -0.08 && past < 0.38
+                let out: f32 = std.f32.atan2(s[u], s[u + 2]) + (if mode == 2 { PI } else { 0.0 })
+                let off: f32 = s[u + 3] - out
+                assert std.f32.abs(std.f32.atan2(std.f32.sin(off), std.f32.cos(off))) < 0.08
+            }
+        }
+    }
+}
+
+test "clearance is the distance to the nearest living enemy, more if they cannot see the spot" {
+    let a: SimArena = sim_arena(3)
+    assert clearance(a.s, 9, 0.0, 0.0) == 1000.0
+    a.place(9, 0.0, 0.0, false)
+    assert clearance(a.s, 9, 0.0, 0.0) == 1000.0
+    a.place(2, 12.0, 16.0, false)
+    a.place(5, -30.0, 0.0, false)
+    assert sim_close(clearance(a.s, 9, 0.0, 0.0), 20.0)
+    // The dead and the seats nobody sits in do not count.
+    a.put(2, 5, 0.0)
+    assert sim_close(clearance(a.s, 9, 0.0, 0.0), 30.0)
+    a.put(2, 5, 1.0)
+    a.s[19] = 2.0
+    a.place(7, 3.0, 4.0, false)
+    a.place(3, 1.0, 0.0, false)
+    assert sim_close(clearance(a.s, 9, 0.0, 0.0), 5.0)
+    // Behind a bank, 20 m counts as 45.
+    let b: SimArena = sim_arena(3)
+    b.ridge(10.0, 6.0)
+    b.place(1, 0.0, 20.0, false)
+    assert sim_close(clearance(b.s, 0, 0.0, 0.0), 45.0)
+    assert sim_close(clearance(b.s, 0, 0.0, 15.0), 5.0)
+}
+
+test "a later seat comes back in free for all away from the enemy, facing the middle" {
+    for roll in 0..40u64 {
+        let a: SimArena = sim_arena(3)
+        a.place(1, 10.0, 10.0, false)
+        a.s[0] = 100.0
+        a.s[1] = roll.to_f32() * 977.0 + 1.0
+        spawn(mut a.s, 9)
+        assert len(a.at(9, 0) - 10.0, a.at(9, 2) - 10.0) > 20.0
+        assert std.f32.abs(a.at(9, 0)) <= 40.0 && std.f32.abs(a.at(9, 2)) <= 40.0
+        assert sim_close(a.at(9, 3), std.f32.atan2(a.at(9, 0), a.at(9, 2)))
+        assert a.at(9, 5) == 100.0 && a.at(1, 0) == 10.0
+    }
+}
+
+test "a soldier up on higher ground is hit where they stand, feet to head" {
+    for (h, damage_done) in [(1.0f32, 62.0f32), (1.7, 100.0), (2.2, 0.0), (-0.4, 0.0)] {
+        let a: SimArena = sim_arena(0)
+        // A terrace 2 m up from z = -12 on.
+        for row in 0..37u64 {
+            for ix in 0..SIDE {
+                a.s[T0 + row * SIDE + ix] = 2.0
+            }
+        }
+        a.place(0, 0.0, 0.0, true)
+        a.place(6, 0.0, -20.0, true)
+        assert a.at(6, 1) == 2.0
+        a.aim_at(0, 6, h)
+        a.put(0, 3, 0.0)
+        a.put(0, 4, std.f32.atan2(a.at(6, 1) + h - eye(a.s, U0), 20.0))
+        shoot(mut a.s, 0, 0.0, true)
+        assert sim_close(a.at(6, 5), std.num.max(0.0f32, 100.0 - damage_done))
+    }
+}
+
+test "a burst grenade's slot is reused only after 40 ticks, and there are 16" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 0.0, true)
+    a.put(0, 24, 100.0)
+    a.s[0] = 1000.0
+    for _ in 0..20 {
+        throw_nade(mut a.s, 0)
+    }
+    assert a.at(0, 24) == 84.0
+    // The first one bursts now.
+    a.s[G0 + 6] = 0.0
+    a.s[G0 + 8] = 1000.0
+    a.s[0] = 1039.0
+    throw_nade(mut a.s, 0)
+    assert a.at(0, 24) == 84.0
+    a.s[0] = 1040.0
+    throw_nade(mut a.s, 0)
+    assert a.at(0, 24) == 83.0 && a.s[G0 + 6] == 150.0 && a.s[G0 + 8] == 0.0 && a.s[G0 + 7] == 0.0
+    // With none left, a free slot stays free.
+    a.put(0, 24, 0.0)
+    a.s[G0 + 6] = 0.0
+    throw_nade(mut a.s, 0)
+    assert a.s[G0 + 6] == 0.0
+}
+
+test "birds lift again only after more than four seconds, and hearing stops at 40 m either side" {
+    let a: SimArena = sim_arena(0)
+    a.place(6, 30.0, 0.0, false)
+    a.place(7, 0.0, 30.0, false)
+    a.s[0] = 1000.0
+    noise_at(mut a.s, -20.0, 0.0, 0.0)
+    assert a.at(6, 27) == 0.0 && a.at(7, 27) == 360.0
+    a.put(7, 27, 0.0)
+    noise_at(mut a.s, 0.0, -20.0, 0.0)
+    assert a.at(6, 27) == 360.0 && a.at(7, 27) == 0.0
+    a.s[0] = 1240.0
+    noise_at(mut a.s, 1.0, 2.0, 0.0)
+    assert a.s[16] == 1000.0
+    a.s[0] = 1241.0
+    noise_at(mut a.s, 1.0, 2.0, 0.0)
+    assert a.s[16] == 1241.0 && a.s[17] == 1.0 && a.s[18] == 2.0
+}
+
+test "a kill by a later seat scores for its own team, not for a team mate or the dead" {
+    let a: SimArena = sim_arena(0)
+    a.place(8, 0.0, 0.0, true)
+    a.place(1, 0.0, -5.0, true)
+    a.place(2, 2.0, -5.0, true)
+    damage(mut a.s, 8, 1, 500.0)
+    assert a.s[4] == 1.0 && a.s[3] == 0.0 && a.at(8, 20) == 1.0
+    // Team kills score nothing.
+    damage(mut a.s, 2, 2, 50.0)
+    a.place(3, 4.0, -5.0, true)
+    damage(mut a.s, 3, 2, 500.0)
+    assert a.at(3, 20) == 0.0 && a.s[3] == 0.0 && a.at(2, 21) == 1.0
+}
+
+test "the exports the page calls run the match the tests play" {
+    let a: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    let b: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    init(mut a, 55, 900, 1, 6)
+    new_match(mut b, 55, 900, 1, 6)
+    let input: Vec<f32> = Vec.filled(144, 0.0)
+    input[SIM_IN_FORWARD] = 1.0
+    for _ in 0..50 {
+        step(mut a, input.view_of(), 1)
+        advance(mut b, input.view_of(), 1)
+    }
+    assert a[0] == 50.0 && same(a, b)
+}
+
+test "free for all never puts you back in the water" {
+    for roll in 0..40u64 {
+        let a: SimArena = sim_arena(3)
+        for i in T0..SIM_LEN {
+            a.s[i] = -2.0
+        }
+        // Dry only east of x = -10, by 5 cm over the line respawns allow; the enemy stands there too.
+        for row in 0..SIDE {
+            for ix in 38..SIDE {
+                a.s[T0 + row * SIDE + ix] = -0.85
+            }
+        }
+        a.place(1, 25.0, 0.0, false)
+        a.s[0] = 100.0
+        a.s[1] = roll.to_f32() * 911.0 + 1.0
+        a.put(0, 0, -30.0)
+        spawn(mut a.s, 0)
+        assert a.at(0, 1) == -0.85 && a.at(0, 0) >= -10.0
+    }
+}
+
+test "a new zone is held by nobody" {
+    let a: SimArena = sim_arena(1)
+    a.s[14] = 2.0
+    move_zone(mut a.s)
+    assert a.s[14] == 0.0
+}
+
+test "a wide rock behind a thin trunk in the list still stops a shot at its near face" {
+    let a: SimArena = sim_arena(0)
+    a.prop(0.0, -10.0, 0.4, 11.0, 0.0)
+    a.prop(30.0, 30.0, 0.0, 0.5, 5.0)
+    // Listed after both: its centre lies past the trunk, its face well short of it.
+    a.prop(0.0, -11.0, 3.0, 6.0, 3.0)
+    assert sim_close(reach(a.s, 0.0, 1.62, 0.0, 0.0, 0.0, -1.0, 90.0), 8.0)
+}

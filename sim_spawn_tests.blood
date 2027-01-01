@@ -1,0 +1,40 @@
+namespace shooter
+
+// Where soldiers appear.
+
+// Soldiers standing inside something they cannot walk through.
+fn sim_buried(s: [f32], i: u64) -> bool {
+    let u: u64 = U0 + i * US
+    for k in 0..s[5].to_u64() {
+        let p: u64 = P0 + k * 5
+        if s[p + 4] != 4.0 && s[p + 4] != 5.0 && len(s[u] - s[p], s[u + 2] - s[p + 1]) < s[p + 2] + 0.34 {
+            return true
+        }
+    }
+    false
+}
+
+test "nobody spawns or respawns inside a tree, rock or stump" {
+    let buried: u64 = 0
+    for seed in 0u32..40u32 {
+        for mode in 0u32..4u32 {
+            let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+            new_match(mut s, seed, 0, mode, 6)
+            for round in 0..4 {
+                for i in 0..UNITS {
+                    if round > 0 {
+                        s[0] = 100.0
+                        spawn(mut s, i)
+                    }
+                    if sim_buried(s, i) {
+                        buried += 1
+                    }
+                    assert s[U0 + i * US + 1] == ground(s, s[U0 + i * US], s[U0 + i * US + 2])
+                    assert std.f32.abs(s[U0 + i * US]) <= HALF && std.f32.abs(s[U0 + i * US + 2]) <= HALF
+                    assert s[U0 + i * US + 19] == 0.0
+                }
+            }
+        }
+    }
+    assert buried == 0
+}

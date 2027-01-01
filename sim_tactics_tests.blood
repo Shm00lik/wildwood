@@ -1,0 +1,290 @@
+namespace shooter
+
+// What bots do between and during fights, where free for all puts you back, and matches that run for hours.
+
+// Bot 6 (red) alone at the origin, sure that an enemy is `d` metres ahead at -z.
+fn sim_hunter(d: f32, roll: u64) -> SimArena {
+    let a: SimArena = sim_arena(0)
+    a.place(6, 0.0, 0.0, false)
+    a.put(6, 25, 0.0)
+    a.put(6, 26, -d)
+    a.put(6, 27, 360.0)
+    a.s[1] = roll.to_f32() * 997.0 + 1.0
+    a
+}
+
+// How many of `rolls` hunts throw a grenade within `ticks`.
+fn sim_lobs(d: f32, wall: f32, ticks: u64, rolls: u64) -> u64 {
+    let thrown: u64 = 0
+    for roll in 0..rolls {
+        let a: SimArena = sim_hunter(d, roll)
+        if wall > 0.0 {
+            a.ridge(-wall, 4.0)
+        }
+        a.ticks(ticks)
+        if a.at(6, 24) < 2.0 {
+            assert a.s[G0 + 7] == 6.0 && a.s[G0 + 5] < 0.0
+            thrown += 1
+        }
+    }
+    thrown
+}
+
+test "a bot flushes a lost target with a grenade, from 8 to 22 metres and never into a bank in front" {
+    // About 0.6 percent a tick for the 100 ticks the contact stays fresh.
+    let n: u64 = sim_lobs(19.0, 0.0, 100, 60)
+    assert n > 12 && n < 48
+    assert sim_lobs(30.0, 0.0, 100, 60) == 0
+    assert sim_lobs(7.0, 0.0, 100, 60) == 0
+    assert sim_lobs(19.0, 4.0, 60, 60) == 0
+    // Once the contact has gone stale there is nothing to flush.
+    let stale: u64 = 0
+    for roll in 0..60u64 {
+        let a: SimArena = sim_hunter(19.0, roll)
+        a.put(6, 27, 250.0)
+        a.ticks(100)
+        stale += if a.at(6, 24) < 2.0 { 1 } else { 0 }
+    }
+    assert stale == 0
+}
+
+test "the flushing grenade is lobbed upward towards the contact" {
+    for roll in 0..60u64 {
+        let a: SimArena = sim_hunter(19.0, roll)
+        for _ in 0..100 {
+            a.ticks(1)
+            if a.at(6, 24) < 2.0 {
+                assert a.at(6, 4) == 0.35 && a.s[G0 + 4] > 0.15
+                // Towards the contact at (0, -19), from wherever the bot has got to.
+                let vx: f32 = a.s[G0 + 3]
+                let vz: f32 = a.s[G0 + 5]
+                let tx: f32 = -a.at(6, 0)
+                let tz: f32 = -19.0 - a.at(6, 2)
+                assert (vx * tx + vz * tz) / len(vx, vz) / len(tx, tz) > 0.98
+                return
+            }
+        }
+    }
+    assert false
+}
+
+// Red bot 6 facing a blue human who is `d` metres ahead and does not shoot back.
+fn sim_faceoff(d: f32) -> SimArena {
+    let a: SimArena = sim_watch(6, d)
+    a.put(0, 5, 100.0)
+    a
+}
+
+test "in a firefight a bot circles its enemy, both ways over time, without closing in" {
+    let left: bool = false
+    let right: bool = false
+    let ducked: bool = false
+    let stood: bool = false
+    let a: SimArena = sim_faceoff(18.0)
+    for _ in 0..900 {
+        a.put(0, 5, 100.0)
+        let x: f32 = a.at(6, 0)
+        let z: f32 = a.at(6, 2)
+        a.ticks(1)
+        let range: f32 = len(a.at(6, 0), a.at(6, 2))
+        let step: f32 = len(a.at(6, 0) - x, a.at(6, 2) - z)
+        let pace: f32 = if a.at(6, 18) == 1.0 { 0.03 } else { 0.062 }
+        assert step > pace * 0.5 && step < pace * 0.6
+        assert range < 19.5
+        // Which way round the enemy it is going.
+        let turning: f32 = x * (a.at(6, 2) - z) - z * (a.at(6, 0) - x)
+        left = left || turning > 0.0
+        right = right || turning < 0.0
+        ducked = ducked || a.at(6, 18) == 1.0
+        stood = stood || a.at(6, 18) == 0.0
+    }
+    assert left && right && ducked && stood
+}
+
+test "a bot closes in on an enemy beyond 22 metres" {
+    let a: SimArena = sim_faceoff(35.0)
+    a.ticks(100)
+    assert len(a.at(6, 0), a.at(6, 2)) < 31.0
+}
+
+test "a bot fighting in the stream drifts to the nearer bank" {
+    for side in [-1.0f32, 1.0] {
+        let a: SimArena = sim_arena(0)
+        for i in T0..SIM_LEN {
+            a.s[i] = -2.0
+        }
+        // stream_z(0) is 0, so the sign of z is the nearer bank. The enemy stands square to it.
+        a.place(6, 0.0, side * 0.4, false)
+        a.place(0, -18.0, side * 0.4, true)
+        a.put(6, 3, std.f32.HALF_PI)
+        a.put(6, 23, 1.0)
+        a.s[1] = 100.0
+        let z: f32 = a.at(6, 2)
+        a.ticks(1)
+        // The drift is along z, on top of circling, which is also along z here.
+        let first: f32 = a.at(6, 2) - z
+        let b: SimArena = sim_arena(0)
+        b.place(6, 0.0, side * 0.4, false)
+        b.place(0, -18.0, side * 0.4, true)
+        b.put(6, 3, std.f32.HALF_PI)
+        b.put(6, 23, 1.0)
+        b.s[1] = 100.0
+        b.ticks(1)
+        let dry: f32 = b.at(6, 2) - b.s[U0 + 2]
+        assert a.at(6, 22) == 1.0 && b.at(6, 22) == 1.0
+        // Wet steps are 60 percent of dry ones; what is left over is the drift.
+        assert (first - dry * 0.6) * side > 0.02
+    }
+}
+
+test "a bot gets round a trunk that stands in its way" {
+    let passed: u64 = 0
+    for roll in 0..20u64 {
+        let a: SimArena = sim_hunter(30.0, roll)
+        a.prop(0.0, -6.0, 0.9, 11.0, 0.0)
+        a.ticks(240)
+        if a.at(6, 2) < -8.0 {
+            passed += 1
+        }
+    }
+    assert passed == 20
+}
+
+test "bots on the way in take different flanks" {
+    let xs: Vec<f32> = []
+    for i in 6..9u64 {
+        let a: SimArena = sim_arena(0)
+        a.place(i, 0.0, 0.0, false)
+        a.put(i, 25, 0.0)
+        a.put(i, 26, -30.0)
+        a.put(i, 27, 360.0)
+        a.ticks(100)
+        xs.push(a.at(i, 0))
+    }
+    assert std.f32.abs(xs[0] - xs[1]) > 1.0 && std.f32.abs(xs[1] - xs[2]) > 1.0 && std.f32.abs(xs[0] - xs[2]) > 2.0
+}
+
+// ---- Free for all respawns.
+
+test "free for all puts you back behind cover when there is some" {
+    let hidden_side: u64 = 0
+    for roll in 0..100u64 {
+        let a: SimArena = sim_arena(3)
+        a.ridge(0.0, 6.0)
+        a.place(1, 0.0, 10.0, true)
+        a.s[0] = 100.0
+        a.s[1] = roll.to_f32() * 613.0 + 1.0
+        spawn(mut a.s, 0)
+        if a.at(0, 2) < 0.0 {
+            hidden_side += 1
+        }
+    }
+    assert hidden_side >= 95
+}
+
+test "on a real map a free for all respawn is nearly always out of the enemy's sight, and dry" {
+    let seen: u64 = 0
+    for seed in 0u32..200u32 {
+        let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+        new_match(mut s, seed, 0, 3, 1)
+        s[0] = 100.0
+        spawn(mut s, 0)
+        let u: u64 = U0
+        let v: u64 = U0 + 6 * US
+        let oy: f32 = eye(s, u)
+        let dx: f32 = s[v] - s[u]
+        let dy: f32 = eye(s, v) - oy
+        let dz: f32 = s[v + 2] - s[u + 2]
+        let line: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if reach(s, s[u], oy, s[u + 2], dx / line, dy / line, dz / line, line) >= line - 0.4 {
+            seen += 1
+        }
+        assert s[u + 1] > WATER - 0.5
+    }
+    // 2 of 200 when written: eight random spots are not always enough.
+    assert seen <= 6
+}
+
+// ---- Matches that run for hours.
+
+fn sim_soak(mode: u32, ticks: u64, clock: f32) -> u64 {
+    let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    new_match(mut s, 99, 0, mode, 6)
+    s[0] = clock
+    let input: Vec<f32> = Vec.filled(144, 0.0)
+    let shots: u64 = 0
+    for t in 0..ticks {
+        advance(mut s, input.view_of(), 0)
+        for i in 0..UNITS {
+            if s[U0 + i * US + 13] == s[0] {
+                shots += 1
+            }
+        }
+        if t % 600 == 0 {
+            assert sim_sane(s)
+        }
+    }
+    assert sim_sane(s)
+    shots
+}
+
+test "minutes of bots in every mode stay sane and keep fighting" {
+    for mode in 0u32..4u32 {
+        assert sim_soak(mode, 5400, 0.0) > 20
+    }
+}
+
+test "five minutes of team deathmatch bots stay sane" {
+    assert sim_soak(0, 18000, 0.0) > 150
+}
+
+test "a match left running for three days still counts ticks and fights" {
+    // f32 counts whole ticks up to 2^24, which is 77 hours at 60 a second.
+    assert sim_soak(0, 3600, 15552000.0) > 20
+    let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    new_match(mut s, 99, 0, 0, 6)
+    s[0] = 15552000.0
+    let input: Vec<f32> = Vec.filled(144, 0.0)
+    advance(mut s, input.view_of(), 0)
+    assert s[0] == 15552001.0
+}
+
+test "the water line: soldiers wade below -1.05 and stride above it" {
+    for (floor, wet) in [(-1.2f32, true), (-0.9, false)] {
+        let a: SimArena = sim_arena(0)
+        for i in T0..SIM_LEN {
+            a.s[i] = floor
+        }
+        a.place(0, 0.0, 0.0, true)
+        a.hold(0, SIM_IN_FORWARD, 1.0)
+        a.ticks(1)
+        assert sim_close(a.at(0, 2), if wet { -0.078 * 0.6 } else { -0.078 })
+    }
+}
+
+test "free for all bots patrol the whole map, team bots mostly the far side" {
+    let north: Vec<f32> = []
+    for mode in [3u32, 0] {
+        let a: SimArena = sim_arena(mode)
+        // Soldier 0 is blue, which in team play patrols towards -z.
+        a.place(0, 0.0, 0.0, false)
+        let most: f32 = 0.0
+        for _ in 0..12000 {
+            a.ticks(1)
+            most = std.f32.max(most, a.at(0, 2))
+        }
+        north.push(most)
+    }
+    assert north[0] > 20.0 && north[1] < 16.0
+}
+
+test "a bot taking over a seat left at an absurd heading can still turn" {
+    // A peer may send yaws up to 2^24, where f32 steps a whole radian and a 0.07 turn rounds away.
+    let a: SimArena = sim_faceoff(18.0)
+    a.put(6, 3, 16000000.0)
+    for _ in 0..200 {
+        a.put(0, 5, 100.0)
+        a.ticks(1)
+    }
+    assert a.at(6, 13) > 0.0
+}

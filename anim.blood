@@ -18,6 +18,11 @@ fn flag(on: bool) -> f32 {
 // 21 alive, 22 aim bend, 23-25 rifle offset from the neck, 26 rifle pitch.
 @export("anim_soldier")
 pub fn pose_soldier(mut p: [f32], s: [f32], unit: u32, dt: f32) {
+    soldier_pose(mut p, s, unit, dt)
+}
+
+// Plain, so tests can reach it through a helper; an @export can only be called from a test body.
+fn soldier_pose(mut p: [f32], s: [f32], unit: u32, dt: f32) {
     let u: u64 = 32 + unit.to_u64() * 32
     let t: f32 = s[0]
     let alive: bool = s[u + 5] > 0.0
@@ -130,6 +135,11 @@ requires keys.len() >= 8 && keys.len() % 4 == 0
 // 23-25 gun rotation, 26 scope shown.
 @export("anim_view")
 pub fn pose_view(mut v: [f32], s: [f32], unit: u32, yaw: f32, pitch: f32, bob: f32, dt: f32, zoomed: u32, show: u32) {
+    view_pose(mut v, s, unit, yaw, pitch, bob, dt, zoomed, show)
+}
+
+// Plain, so tests can reach it through a helper; an @export can only be called from a test body.
+fn view_pose(mut v: [f32], s: [f32], unit: u32, yaw: f32, pitch: f32, bob: f32, dt: f32, zoomed: u32, show: u32) {
     let me: u64 = 32 + unit.to_u64() * 32
     let t: f32 = s[0]
     let zoom: bool = zoomed != 0

@@ -1,0 +1,98 @@
+namespace shooter
+
+// Exact numbers for the scenery code where range checks alone let a wrong formula through.
+
+fn world_rgb(h: f64, s: f64, l: f64, r: f64, g: f64, b: f64) -> bool {
+    let out: Vec<f64> = Vec.filled(3, 9.0)
+    world_hsl(mut out, 0, h, s, l)
+    world_near(out[0], r) && world_near(out[1], g) && world_near(out[2], b)
+}
+
+test "hue, saturation and lightness give the colours three.js would" {
+    // All the way round the wheel, so every arm of the hue ramp is used.
+    assert world_rgb(0.0, 1.0, 0.5, 1.0, 0.0, 0.0)
+    assert world_rgb(1.0 / 12.0, 1.0, 0.5, 1.0, 0.5, 0.0)
+    assert world_rgb(0.25, 1.0, 0.5, 0.5, 1.0, 0.0)
+    assert world_rgb(5.0 / 12.0, 1.0, 0.5, 0.0, 1.0, 0.5)
+    assert world_rgb(7.0 / 12.0, 1.0, 0.5, 0.0, 0.5, 1.0)
+    assert world_rgb(0.75, 1.0, 0.5, 0.5, 0.0, 1.0)
+    assert world_rgb(11.0 / 12.0, 1.0, 0.5, 1.0, 0.0, 0.5)
+    // Darker and lighter than the middle.
+    assert world_rgb(0.0, 0.5, 0.25, 0.375, 0.125, 0.125)
+    assert world_rgb(0.0, 0.5, 0.75, 0.875, 0.625, 0.625)
+}
+
+test "the wall of trees past the border stands where it always has" {
+    let s: Vec<f32> = world_forest(4, 0, 3600, 4)
+    let n: u64 = s[5].to_u64()
+    let out: Vec<f64> = Vec.filled((n + 260) * 7, 0.0)
+    let _ = world_props(s, mut out)
+    // Number, kind, x, z, turn, scale. The first is straight out; the second is pushed off a corner.
+    for (i, kind, x, z, turn, scale) in [(0u64, 1.0f64, 57.2f64, 0.0f64, 0.0f64, 1.0f64), (1, 0.0, -47.0, 43.056129, 2.39996, 1.12), (3, 1.0, 36.811016, 48.012489, 7.19988, 1.36), (38, 0.0, -58.051876, -5.373049, 91.19848, 1.36)] {
+        let o: u64 = (n + i) * 7
+        assert out[o] == kind && std.f64.copysign(out[o + 1] - x, 1.0) < 0.0001 && std.f64.copysign(out[o + 3] - z, 1.0) < 0.0001
+        assert world_near(out[o + 4], turn) && world_near(out[o + 5], scale) && out[o + 6] == 0.0
+        assert world_near(out[o + 2], world_ground(s, out[o + 1], out[o + 3]) + world_outside(out[o + 1], out[o + 3]) * 0.22 - 0.4)
+    }
+}
+
+test "clear pixels take the average of the solid ones, wherever they are on the sheet" {
+    let px: Vec<u8> = Vec.filled(1048576, 0)
+    // Two solid pixels far into the sheet, one not quite solid, one not quite clear.
+    for (at, red, alpha) in [(1000u64, 100u8, 255u8), (200000, 50, 201), (262000, 250, 200), (10, 7, 24), (11, 7, 23)] {
+        px[at * 4] = red
+        px[at * 4 + 3] = alpha
+    }
+    let out: Vec<u8> = Vec.filled(1048576, 99)
+    world_spray_finish(px, mut out)
+    // Row 0 comes out as row 511.
+    let row: u64 = 511 * 512
+    assert out[(row + 10) * 4] == 7 && out[(row + 11) * 4] == 75 && out[(row + 12) * 4] == 75
+}
+
+test "a second kept quad grows about its own middle" {
+    let a: Vec<f32> = [0.0, 1.0, 4.0, 5.0, 10.0, 11.0, 14.0, 15.0]
+    let out: Vec<f32> = Vec.filled(16, 0.0)
+    assert world_thin(a, 1, 1, mut out) == 2
+    for (at, want) in [(8u64, -0.828427f32), (10, 4.828427), (12, 9.171573), (13, 10.585786), (14, 14.828427), (15, 16.242641)] {
+        assert std.f32.abs(out[at] - want) < 0.00001
+    }
+}
+
+test "level of detail measures the true distance to each cell's edge" {
+    // Two cells centred 13 m from the camera at (1, 1, 1): sphere radius 3, range 20, 100 plants.
+    let cells: Vec<f64> = [4.0, 5.0, 13.0, 3.0, 20.0, 100.0, -2.0, -3.0, -11.0, 1.0, 10.0, 100.0]
+    let out: Vec<u32> = Vec.filled(4, 7)
+    world_cull(cells, 1.0, 1.0, 1.0, 1.0, 1.0, mut out)
+    // Half way out: 15 percent of the way through the thinning band of 65 percent.
+    assert out[0] == 1 && out[1] == 88
+    assert out[2] == 0 && out[3] == 50
+    world_cull(cells, 1.0, 1.0, 1.0, 0.51, 1.0, mut out)
+    assert out[0] == 1 && out[2] == 0
+    world_cull(cells, 1.0, 1.0, 1.0, 0.49, 1.0, mut out)
+    assert out[0] == 0
+    // Leaves thin past 24 m times the reach: these are 12 m from the edge.
+    let spheres: Vec<f64> = [4.0, 5.0, 13.0, 1.0, -2.0, -3.0, -11.0, 2.0]
+    let flags: Vec<u8> = Vec.filled(2, 7)
+    world_far(spheres, 1.0, 1.0, 1.0, 0.49, mut flags)
+    assert flags[0] == 1 && flags[1] == 0
+    world_far(spheres, 1.0, 1.0, 1.0, 0.51, mut flags)
+    assert flags[0] == 0 && flags[1] == 0
+    world_far(spheres, 1.0, 1.0, 1.0, 0.4, mut flags)
+    assert flags[0] == 1 && flags[1] == 1
+}
+
+test "a burst's size, light, debris and loudness at a quarter of a second, 13 m off in all three axes" {
+    let s: Vec<f32> = Vec.filled(576, 0.0)
+    s[0] = 1000.0
+    s[G0] = 10.0
+    s[G0 + 1] = 2.0
+    s[G0 + 2] = 3.0
+    s[G0 + 8] = 985.0
+    let out: Vec<f64> = Vec.filled(12, -5.0)
+    let quake: f64 = world_nades(s, 13.0, 6.0, 15.0, 1, mut out)
+    assert out[1] == 10.0 && out[2] == 2.0 && out[3] == 3.0 && out[4] == 1.0
+    assert world_near(out[5], 2.0) && world_near(out[6], 0.25) && world_near(out[7], 33.75) && world_near(out[8], 1.75)
+    assert world_near(out[9], 1.6875) && world_near(out[10], 1.0 - 0.25 / 1.2) && world_near(out[11], 0.48)
+    assert world_near(quake, 0.5 * 0.35)
+}

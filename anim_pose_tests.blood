@@ -1,0 +1,428 @@
+namespace shooter
+
+// The exact pose numbers the page applies. Soldier 3 throughout, so reading the wrong slot shows.
+
+const ANIM_U: u64 = 32 + 3 * 32
+
+fn anim_one() -> Vec<f32> {
+    let s: Vec<f32> = Vec.filled(416, 0.0)
+    s[ANIM_U + 5] = 100.0
+    // Never shot, as a new match leaves it.
+    s[ANIM_U + 13] = -1000.0
+    s
+}
+
+// Walk the soldier `steps` ticks by (dx, dz) a tick and return the settled pose.
+fn anim_moving(yaw: f32, dx: f32, dz: f32, speed: f32) -> Vec<f32> {
+    let s: Vec<f32> = anim_one()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    s[ANIM_U + 3] = yaw
+    s[ANIM_U + 19] = speed
+    for i in 0..80 {
+        s[ANIM_U] = dx * i.to_f32()
+        s[ANIM_U + 2] = dz * i.to_f32()
+        soldier_pose(mut p, s, 3, 1.0)
+    }
+    p
+}
+
+test "feet point where the soldier travels, and walk the stride backwards when backing up" {
+    // Yaw 0 faces -z, so +x is to the right.
+    let forward = anim_moving(0.0, 0.0, -0.1, 6.0)
+    assert sim_close(forward[8], 0.0) && sim_close(forward[0], 0.0) && sim_close(forward[1], -0.1)
+    let right = anim_moving(0.0, 0.1, 0.0, 6.0)
+    assert sim_close(right[8], 1.1)
+    let left = anim_moving(0.0, -0.1, 0.0, 6.0)
+    assert sim_close(left[8], -1.1)
+    // Forward and to the right at 45 degrees.
+    assert sim_close(anim_moving(0.0, 0.1, -0.1, 6.0)[8], std.f32.PI / 4.0)
+    // Backing up to the right turns the hips the other way.
+    assert sim_close(anim_moving(0.0, 0.1, 0.17, 6.0)[8], -std.f32.atan2(0.1, 0.17))
+    // Turned a quarter left, +x is behind and -z is to the right.
+    assert sim_close(anim_moving(std.f32.HALF_PI, 0.0, -0.1, 6.0)[8], 1.1)
+    assert sim_close(anim_moving(std.f32.HALF_PI, -0.1, 0.0, 6.0)[8], 0.0)
+}
+
+test "walking blends into running between 2 and 4.5 m/s, and stride speed follows" {
+    for (speed, walk, run) in [(0.2f32, 0.0f32, 0.0f32), (1.0, 1.0, 0.0), (3.0, 0.6, 0.4), (4.5, 0.0, 1.0), (20.0, 0.0, 1.0)] {
+        let p = anim_moving(0.0, 0.0, -0.1, speed)
+        assert sim_close(p[4], walk) && sim_close(p[5], run)
+        assert sim_close(p[10], if run > 0.0 { 1.0 } else { 0.0 })
+    }
+    let s: Vec<f32> = anim_one()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    for (speed, dz, want) in [(3.0f32, -1.0f32, 0.121f32), (0.0, -1.0, 0.055), (20.0, -1.0, 0.22), (3.0, 1.0, 0.879)] {
+        s[ANIM_U + 19] = speed
+        p[9] = 0.0
+        p[0] = 0.0
+        p[1] = 0.0
+        p[3] = s[ANIM_U + 2]
+        s[ANIM_U + 2] += dz
+        pose_soldier(mut p, s, 3, 0.1)
+        assert sim_close(p[9], want)
+        // A tenth of a second eases 90 percent of the way; the travel direction 30 percent.
+        assert sim_close(p[1], dz * 0.3)
+    }
+    // Sliding is not striding.
+    s[ANIM_U + 19] = 8.0
+    s[ANIM_U + 18] = 2.0
+    p[4] = 0.0
+    p[5] = 0.0
+    pose_soldier(mut p, s, 3, 0.1)
+    assert p[4] == 0.0 && p[5] == 0.0
+    // Easing is proportional to the frame time.
+    s[ANIM_U + 18] = 0.0
+    pose_soldier(mut p, s, 3, 0.05)
+    assert sim_close(p[5], 0.45)
+}
+
+test "crouching folds each joint by its own amount, and death tips the body over" {
+    let s: Vec<f32> = anim_one()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    s[ANIM_U + 18] = 1.0
+    pose_soldier(mut p, s, 3, 1.0)
+    for (at, want) in [(14u64, 38.0f32), (15, 1.35), (16, -1.9), (17, 0.45), (18, -1.6), (19, -0.2), (20, 1.0), (21, 1.0)] {
+        assert sim_close(p[at], want)
+    }
+    s[ANIM_U + 18] = 0.0
+    pose_soldier(mut p, s, 3, 1.0)
+    for at in 14..21u64 {
+        assert p[at] == 0.0
+    }
+    s[ANIM_U + 5] = 0.0
+    pose_soldier(mut p, s, 3, 0.2)
+    // 0.44 of the way down: the fall speeds up as the square.
+    assert sim_close(p[7], 0.44) && sim_close(p[11], 0.1936 * 1.5) && sim_close(p[12], 0.1936 * 0.16) && sim_close(p[13], 0.1936 * 0.5) && p[21] == 0.0
+    pose_soldier(mut p, s, 3, 1.0)
+    assert p[7] == 1.0 && sim_close(p[11], 1.5) && sim_close(p[12], 0.16) && sim_close(p[13], 0.5)
+    // Back on their feet at once.
+    s[ANIM_U + 5] = 1.0
+    pose_soldier(mut p, s, 3, 0.01)
+    assert p[7] == 0.0 && p[11] == 0.0
+}
+
+test "a soldier's rifle follows the aim and kicks back for 8 ticks after a shot" {
+    let s: Vec<f32> = anim_one()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    for (pitch, held) in [(0.5f32, 0.5f32), (1.4, 0.9), (-1.4, -0.9)] {
+        s[ANIM_U + 4] = pitch
+        pose_soldier(mut p, s, 3, 0.1)
+        assert sim_close(p[22], held * 0.45) && sim_close(p[23], 0.11) && sim_close(p[26], held)
+        assert sim_close(p[24], std.f32.sin(held) * 0.12 - 0.11) && sim_close(p[25], -0.27)
+    }
+    s[ANIM_U + 13] = 1000.0
+    for (age, back) in [(0.0f32, 0.05f32), (4.0, 0.025), (8.0, 0.0), (-1.0, 0.0)] {
+        s[0] = 1000.0 + age
+        pose_soldier(mut p, s, 3, 0.1)
+        assert sim_close(p[25], back - 0.27)
+    }
+    // Never shot.
+    s[ANIM_U + 13] = 0.0
+    s[0] = 0.0
+    pose_soldier(mut p, s, 3, 0.1)
+    assert sim_close(p[25], -0.27)
+}
+
+// ---- The first-person weapon.
+
+// One frame long enough that every easing finishes, with the clock at a zero of the breathing.
+fn anim_view_of(s: [f32], yaw: f32, pitch: f32, bob: f32, zoomed: u32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    v[0] = s[ANIM_U + 7]
+    v[2] = yaw
+    v[3] = pitch
+    view_pose(mut v, s, 3, yaw, pitch, bob, 1.0, zoomed, 1)
+    v
+}
+
+fn anim_gun(v: [f32], x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32) -> bool {
+    sim_close3(v[20], v[21], v[22], x, y, z) && sim_close3(v[23], v[24], v[25], rx, ry, rz)
+}
+
+fn sim_close3(a: f32, b: f32, c: f32, x: f32, y: f32, z: f32) -> bool {
+    std.f32.abs(a - x) < 0.0005 && std.f32.abs(b - y) < 0.0005 && std.f32.abs(c - z) < 0.0005
+}
+
+test "where the rifle and the pistol sit: hip, sights, sprint, and hidden below" {
+    let s: Vec<f32> = anim_one()
+    assert anim_gun(anim_view_of(s, 0.0, 0.0, 0.0, 0), 0.15, -0.175, -0.66, 0.0, 0.085, 0.0)
+    assert anim_gun(anim_view_of(s, 0.0, 0.0, 0.0, 1), 0.0, -0.12, -0.6, 0.0, 0.0, 0.0)
+    s[ANIM_U + 7] = 1.0
+    s[ANIM_U + 9] = 12.0
+    assert anim_gun(anim_view_of(s, 0.0, 0.0, 0.0, 0), 0.11, -0.14, -0.46, 0.0, 0.07, 0.0)
+    assert anim_gun(anim_view_of(s, 0.0, 0.0, 0.0, 1), 0.0, -0.064, -0.52, 0.0, 0.0, 0.0)
+    // Sprinting: over 6 m/s, upright, not aiming. The bob is at full stride (1.3), doubled by running.
+    s[ANIM_U + 19] = 7.0
+    let bob: f32 = 1.3 * 2.0 * 0.014
+    assert anim_gun(anim_view_of(s, 0.0, 0.0, 0.0, 0), 0.11 + bob - 0.02, -0.14 - 0.03, -0.46, 0.55, 0.07 + 0.25, bob * 2.0)
+    s[ANIM_U + 7] = 0.0
+    s[ANIM_U + 8] = 5.0
+    assert anim_gun(anim_view_of(s, 0.0, 0.0, 0.0, 0), 0.15 + bob - 0.08, -0.175 - 0.025, -0.66, -0.2, 0.085 + 0.75, bob * 2.0 + 0.25)
+    assert anim_view_of(s, 0.0, 0.0, 0.0, 0)[7] == 1.0 && anim_view_of(s, 0.0, 0.0, 0.0, 1)[7] == 0.0
+    // Neither crouched, nor slow, nor just after a shot.
+    for (field, value) in [(18u64, 1.0f32), (19, 6.0)] {
+        let t: Vec<f32> = anim_one()
+        t[ANIM_U + 19] = 7.0
+        t[ANIM_U + field] = value
+        assert anim_view_of(t, 0.0, 0.0, 0.0, 0)[7] == 0.0
+    }
+    s[0] = 110.0
+    s[ANIM_U + 13] = 100.0
+    assert anim_view_of(s, 0.0, 0.0, 0.0, 0)[7] == 0.0
+    s[0] = 120.0
+    assert anim_view_of(s, 0.0, 0.0, 0.0, 0)[7] == 1.0
+    // A soldier with no weapon drawn: fully lowered.
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    let still: Vec<f32> = anim_one()
+    pose_view(mut v, still, 3, 0.0, 0.0, 0.0, 1.0, 0, 0)
+    assert v[1] == 1.0 && sim_close3(v[20], v[21], v[23], 0.15, -0.475, -0.9) && v[19] == 0.0
+}
+
+test "the stride bobs the weapon by speed, on the ground only and never in a slide" {
+    let s: Vec<f32> = anim_one()
+    s[ANIM_U + 19] = 2.5
+    let v = anim_view_of(s, 0.0, 0.0, 1.0, 0)
+    assert v[8] == 0.5
+    let x: f32 = std.f32.cos(0.5) * 0.014 * 0.5
+    let y: f32 = -std.f32.sin(0.5) * 0.014 * 0.5
+    assert anim_gun(v, 0.15 + x, -0.175 + y, -0.66, 0.0, 0.085, x * 2.0)
+    // The dip is the same either side of the stride.
+    assert sim_close(anim_view_of(s, 0.0, 0.0, -1.0, 0)[21], -0.175 + y)
+    for (field, value) in [(17u64, 0.1f32), (18, 2.0)] {
+        let t: Vec<f32> = anim_one()
+        t[ANIM_U + 19] = 2.5
+        t[ANIM_U + field] = value
+        assert anim_view_of(t, 0.0, 0.0, 1.0, 0)[8] == 0.0
+    }
+    // The clock makes it breathe.
+    s[ANIM_U + 19] = 0.0
+    s[0] = 55.0 * std.f32.HALF_PI
+    assert sim_close3(anim_view_of(s, 0.0, 0.0, 0.0, 0)[21], 0.0, 0.0, -0.175 + 0.0022, 0.0, 0.0)
+    assert sim_close3(anim_view_of(s, 0.0, 0.0, 0.0, 1)[21], 0.0, 0.0, -0.12 + 0.00033, 0.0, 0.0)
+}
+
+test "the weapon trails the view, less through the sights" {
+    let s: Vec<f32> = anim_one()
+    for (turn, sway) in [(0.02f32, 0.01f32), (0.4, 0.035), (-0.4, -0.035)] {
+        let v: Vec<f32> = Vec.filled(32, 0.0)
+        pose_view(mut v, s, 3, turn, turn, 0.0, 0.1, 0, 1)
+        let up: f32 = std.num.clamp(turn * 0.5, -0.03, 0.03)
+        assert sim_close(v[4], sway) && sim_close(v[5], up) && v[2] == turn && v[3] == turn
+        assert anim_gun(v, 0.15 + sway, -0.175 - up, -0.66, -up * 1.5, 0.085 + sway * 1.5, -sway * 2.0)
+        // Half the frame, half the way.
+        let h: Vec<f32> = Vec.filled(32, 0.0)
+        pose_view(mut h, s, 3, turn, turn, 0.0, 0.05, 0, 1)
+        assert sim_close(h[4], sway * 0.5) && sim_close(h[5], up * 0.5)
+    }
+}
+
+test "a shot throws the weapon back, sharply then dying away" {
+    let s: Vec<f32> = anim_one()
+    s[ANIM_U + 13] = 100.0
+    s[ANIM_U + 8] = 5.0
+    s[ANIM_U + 9] = 12.0
+    for (age, kick) in [(0.0f32, 0.6f32), (1.0, 0.8), (2.0, 1.0), (7.0, 0.3679), (29.0, 0.0045), (30.0, 0.0), (-1.0, 0.0)] {
+        s[0] = 100.0 + age
+        s[ANIM_U + 7] = 0.0
+        let breathe: f32 = std.f32.sin((100.0 + age) / 55.0) * 0.0022
+        let v = anim_view_of(s, 0.0, 0.0, 0.0, 0)
+        // The bolt moves from tick 12; only the gun itself is checked here.
+        assert sim_close3(v[21], v[22], v[23], -0.175 + breathe + kick * 0.012, -0.66 + kick * 0.085, kick * 0.11)
+        s[ANIM_U + 7] = 1.0
+        let w = anim_view_of(s, 0.0, 0.0, 0.0, 0)
+        assert sim_close3(w[21], w[22], w[23], -0.14 + breathe + kick * 0.012, -0.46 + kick * 0.045, kick * 0.3)
+        // The slide snaps back and returns within 7 ticks.
+        let slide: f32 = if age >= 0.0 && age < 7.0 { 0.035 * (1.0 - age / 7.0) } else { 0.0 }
+        assert sim_close(w[18] * 10.0, slide * 10.0)
+    }
+    // Through the sights the kick is damped.
+    s[0] = 102.0
+    let v = anim_view_of(s, 0.0, 0.0, 0.0, 1)
+    assert sim_close3(v[22], v[23], 0.0, -0.52 + 0.045 * 0.6, 0.3 * 0.45, 0.0)
+}
+
+// Reload progress p of a weapon, as the view sees it.
+fn anim_reload(pistol: bool, p: f32) -> Vec<f32> {
+    let s: Vec<f32> = anim_one()
+    let ticks: f32 = if pistol { 70.0 } else { 140.0 }
+    s[ANIM_U + 7] = if pistol { 1.0 } else { 0.0 }
+    s[ANIM_U + 9] = 12.0
+    s[ANIM_U + 11] = ticks * (1.0 - p)
+    anim_view_of(s, 0.0, 0.0, 0.0, 1)
+}
+
+test "the rifle hand follows its reload keys" {
+    for (p, x, y, z) in [(0.15f32, 0.012f32, 0.035f32, -0.014f32), (0.32, 0.09, -0.17, 0.06), (0.47, 0.0, 0.0735, -0.0707), (0.6, 0.09, -0.17, 0.06), (0.77, -0.004, 0.056, -0.072), (0.96, 0.006, 0.0175, -0.025)] {
+        let v = anim_reload(false, p)
+        if p == 0.47 {
+            // Between the keys at 0.44 and 0.51, eased.
+            assert v[9] == -0.004 && v[10] < 0.082 && v[10] > 0.058
+        } else {
+            assert sim_close3(v[9], v[10], v[11], x, y, z)
+        }
+    }
+    // The magazine follower travels, then closes; a cartridge shows in two spells.
+    for (p, travel, shown) in [(0.09f32, 0.0f32, 0.0f32), (0.15, 0.036, 0.0), (0.4, 0.072, 1.0), (0.55, 0.072, 0.0), (0.7, 0.072, 1.0), (0.8, 0.072, 0.0), (0.93, 0.0, 0.0)] {
+        let v = anim_reload(false, p)
+        assert sim_close(v[12], travel) && v[13] == shown
+    }
+    // No aiming while reloading, and the gun is held differently in the middle.
+    let v = anim_reload(false, 0.5)
+    assert v[6] == 0.0
+    assert sim_close3(v[20], v[23], v[25], 0.1, 0.14, 0.4)
+    assert sim_close(v[21], -0.165)
+}
+
+test "the off hand follows the pistol's reload keys" {
+    for (p, x, y, z) in [(0.07f32, -0.006f32, -0.03f32, 0.0f32), (0.14, -0.012, -0.06, 0.0), (0.34, -0.05, -0.28, 0.06), (0.56, 0.028, -0.055, -0.04), (0.66, 0.028, -0.008, -0.04), (0.9, 0.0, 0.0, 0.0)] {
+        let v = anim_reload(true, p)
+        assert sim_close3(v[14], v[15], v[16], x, y, z)
+        assert v[9] == 0.0 && v[10] == 0.0 && v[11] == 0.0 && v[13] == 0.0
+    }
+    let v = anim_reload(true, 0.5)
+    assert sim_close3(v[20], v[23], v[25], 0.11 - 0.045, 0.4, -0.45)
+    assert sim_close(v[21], -0.115)
+    // Partway into the dip.
+    let w = anim_reload(true, 0.07)
+    assert sim_close3(w[20], 0.0, 0.0, 0.11 - 0.0225, 0.0, 0.0)
+}
+
+test "working the bolt moves the hand out and back, and the rifle rolls with it" {
+    let s: Vec<f32> = anim_one()
+    s[ANIM_U + 13] = 100.0
+    s[ANIM_U + 8] = 5.0
+    // Halfway through the bolt: hand out, bolt drawn.
+    s[0] = 131.0
+    let v = anim_view_of(s, 0.0, 0.0, 0.0, 0)
+    assert sim_close3(v[9], v[10], v[11], 0.012, 0.035, -0.05 + 0.072)
+    assert sim_close(v[12], 0.072)
+    let kick: f32 = std.f32.exp(-29.0 / 5.0)
+    assert sim_close3(v[25], 0.0, 0.0, -0.08, 0.0, 0.0) && sim_close3(v[22], 0.0, 0.0, -0.66 + kick * 0.085, 0.0, 0.0)
+    // A quarter in: reaching, not yet pulling.
+    s[0] = 112.0 + 38.0 * 0.125
+    let w = anim_view_of(s, 0.0, 0.0, 0.0, 0)
+    assert sim_close3(w[9], w[10], w[11], 0.006, 0.0175, -0.025) && w[12] == 0.0
+}
+
+// ---- The camera.
+
+test "the camera sits at the soldier's eyes, turned by the view, recoil and quake" {
+    let s: Vec<f32> = anim_one()
+    s[ANIM_U] = 3.0
+    s[ANIM_U + 1] = 2.0
+    s[ANIM_U + 2] = -4.0
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    c[0] = 1.62
+    c[2] = 74.0
+    c[4] = 0.1
+    pose_camera(mut c, s, 3, 1, 9.0, 0.7, 0.2, 0.1, 0, 0.5, 0.4, -0.2)
+    assert sim_close3(c[5], c[6], c[7], 3.0, 3.62, -4.0)
+    assert sim_close3(c[8], c[9], c[10], 0.2 + 0.1 + 0.4 * 0.5 * 0.08, 0.7 - 0.2 * 0.5 * 0.08, 0.0)
+    assert c[11] == 0.0
+    // The head bobs with the stride, which grows with speed and time, on the ground only.
+    s[ANIM_U + 19] = 5.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert sim_close(c[1], 1.05) && sim_close(c[6], 3.62 + std.f32.sin(1.05) * 0.035)
+    for (field, value) in [(17u64, 0.1f32), (18, 2.0)] {
+        s[ANIM_U + field] = value
+        pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+        assert sim_close(c[1], 1.05)
+        s[ANIM_U + field] = 0.0
+    }
+    // Eye height and field of view ease a quarter of the way each frame.
+    s[ANIM_U + 18] = 1.0
+    c[0] = 1.62
+    c[2] = 74.0
+    s[ANIM_U + 19] = 0.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 1, 0.0, 0.0, 0.0)
+    assert sim_close(c[0], 1.62 - 0.1425) && sim_close(c[2], 62.5)
+}
+
+test "the death camera stands behind whoever is left, looking where they look" {
+    let s: Vec<f32> = anim_one()
+    s[15] = 2.0
+    s[ANIM_U + 5] = 0.0
+    let w: u64 = 32 + 11 * 32
+    s[w] = 1.0
+    s[w + 1] = 2.0
+    s[w + 2] = 3.0
+    s[w + 3] = 1.0
+    s[w + 5] = 5.0
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert sim_close3(c[5], c[6], c[7], 1.0 + std.f32.sin(1.0) * 3.5, 4.6, 3.0 + std.f32.cos(1.0) * 3.5)
+    assert sim_close3(c[8], c[9], c[10], -0.2, 1.0, 0.0)
+    // In other modes you respawn, so you stay with your body.
+    s[15] = 0.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert c[5] == 0.0
+    // And while alive the royale camera is your own.
+    s[15] = 2.0
+    s[ANIM_U + 5] = 1.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert c[5] == 0.0
+}
+
+// ---- The elbow.
+
+test "the elbow of a bent arm is exactly placed, wherever the shoulder is" {
+    // Bones of 3 and 4, a target 5 away: the elbow makes the right angle, pushed along the pole.
+    let r: Vec<f32> = Vec.filled(18, 0.0)
+    for (ox, oy, oz) in [(0.0f32, 0.0f32, 0.0f32), (1.0, -2.0, 3.0)] {
+        r[0] = ox
+        r[1] = oy
+        r[2] = oz
+        r[3] = ox + 3.0
+        r[4] = oy
+        r[5] = oz
+        r[6] = ox + 3.0
+        r[7] = oy + 4.0
+        r[8] = oz
+        r[9] = ox + 5.0
+        r[10] = oy
+        r[11] = oz
+        r[12] = 2.0
+        r[13] = 0.0
+        r[14] = 7.0
+        place_elbow(mut r)
+        assert sim_close3(r[15] - ox, r[16] - oy, r[17] - oz, 1.8, 0.0, 2.4)
+    }
+    // A target almost on the shoulder keeps it 5 cm off, so the direction stays defined.
+    r[9] = r[0] + 0.01
+    r[3] = r[0] + 0.02
+    r[6] = r[3]
+    r[7] = r[4] + 0.03
+    place_elbow(mut r)
+    assert std.f32.abs(dist(r[15] - r[0], r[16] - r[1], r[17] - r[2]) - 0.02) < 0.001
+}
+
+test "nothing is left over from the frame before: off hand, menu flag and roll" {
+    let s: Vec<f32> = anim_one()
+    s[ANIM_U + 7] = 1.0
+    s[ANIM_U + 9] = 12.0
+    s[ANIM_U + 11] = 46.0
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    v[0] = 1.0
+    pose_view(mut v, s, 3, 0.0, 0.0, 0.0, 1.0, 0, 1)
+    assert v[14] != 0.0 && v[15] != 0.0 && v[16] != 0.0
+    s[ANIM_U + 11] = 0.0
+    pose_view(mut v, s, 3, 0.0, 0.0, 0.0, 1.0, 0, 1)
+    assert v[14] == 0.0 && v[15] == 0.0 && v[16] == 0.0
+    // From the menu's orbit into a match, dead and then alive again.
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    s[ANIM_U + 5] = 0.0
+    pose_camera(mut c, s, 3, 0, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert c[11] == 1.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert c[11] == 0.0 && c[10] == 0.5
+    s[ANIM_U + 5] = 100.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert c[10] == 0.0
+    // The death camera does not keep the roll of the body it left.
+    c[10] = 0.5
+    s[15] = 2.0
+    s[ANIM_U + 5] = 0.0
+    s[32 + 5] = 1.0
+    pose_camera(mut c, s, 3, 1, 0.0, 0.0, 0.0, 0.1, 0, 0.0, 0.0, 0.0)
+    assert c[10] == 0.0 && c[11] == 0.0
+}

@@ -1,5 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wildwood</title>
+<link rel="icon" href="data:,">
 <meta name="description" content="A realistic forest shooter you play in the browser. Team deathmatch, battle royale and more, with friends or bots.">
 <meta property="og:type" content="website"><meta property="og:url" content="https://shm00lik.github.io/wildwood/">
 <meta property="og:title" content="Wildwood: forest shooter with friends"><meta property="og:description" content="A realistic forest shooter you play in the browser. Team deathmatch, battle royale and more, with friends or bots.">
@@ -28,7 +29,7 @@ canvas#c{display:block;width:100vw;height:100vh}
 #menu{overflow:auto;justify-content:safe center}
 [hidden]{display:none!important}
 .row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center}
-button:focus-visible,input:focus-visible{outline:3px solid #ffd23f}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #ffd23f}
 a{color:#cfe0b8;pointer-events:auto}
 input{font:800 22px system-ui;width:6.5em;text-align:center;text-transform:uppercase;padding:7px;border:1px solid #fff8;border-radius:4px;background:#000a;color:#fff}
 #roomcode{font-size:44px;font-weight:900;letter-spacing:10px}
@@ -42,6 +43,8 @@ button:disabled{opacity:.4}
 <div class="o" id="hp"></div><div class="o" id="ammo"></div><div class="o" id="banner" aria-live="polite"></div>
 <div class="o" id="dir"></div><div class="o" id="feed" aria-live="polite"></div><table class="o" id="board" hidden></table>
 <div id="menu"><h1>WILDWOOD</h1><div id="load" role="status">Loading the forest...</div>
+<noscript><div>Wildwood needs JavaScript. Turn it on and reload.</div></noscript>
+<div class="row"><button id="anyway" hidden>Load anyway</button><button id="reload" hidden onclick="location.reload()">Reload</button></div>
 <div class="row" id="rules" hidden><button id="mode"></button><button id="size"></button><button id="time"></button></div>
 <div class="row" id="home" hidden><button id="play">Play with bots</button><button id="hostb">Host online game</button><input id="code" maxlength="5" placeholder="CODE" aria-label="Room code"><button id="joinb">Join</button><button id="watch">Watch bots</button></div>
 <div class="row"><button id="quality"></button></div>
@@ -53,7 +56,22 @@ button:disabled{opacity:.4}
 <div class="small">Scans and sky from <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a> &middot; soldier from Grab3D (CC0, AI-assisted) &middot; three.js, ez-tree, Trystero (MIT) &middot; simulation written in Blood</div>
 <div class="small">Crouch inside a bush to vanish. Gunfire sends birds up and gives you away. Storms cut how far anyone can see.</div></div>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/","@dgreenheck/ez-tree":"https://cdn.jsdelivr.net/npm/@dgreenheck/ez-tree@1.1.0/build/ez-tree.es.js"}}</script>
-<script type="module">
+<script>
+// Runs before anything is downloaded, so a failure never stays a silent "Loading".
+(() => {
+  const el = id => document.getElementById(id);
+  window.fail = text => {
+    if (window.failed) return;
+    window.failed = el('load').textContent = text;
+    el('reload').hidden = false; el('menu').style.display = ''; document.exitPointerLock?.();
+  };
+  window.broke = () => fail('The game could not load. Check your internet connection and any ad or script blocker, then reload.');
+  addEventListener('error', e => { if (!window.ready) broke(); else if (e.error?.name === 'RuntimeError') fail('The game crashed. Reload to play again.'); });
+  setTimeout(() => { if (window.ready || window.failed || !el('anyway').hidden) return;
+    el('load').textContent = 'Still loading. A slow connection takes a while; if nothing changes, reload.'; el('reload').hidden = false; }, +(window.slowAfter ?? 30000));
+})();
+</script>
+<script type="module" onerror="broke()">
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
@@ -67,9 +85,13 @@ import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
 import {Tree} from '@dgreenheck/ez-tree';
 
 const $ = id => document.getElementById(id);
+const stop = text => { fail(text); throw new Error(text); };
+// Storage throws when the browser blocks site data; the choice is then just not remembered.
+const store = (key, value) => { try { return value === undefined ? localStorage.getItem(key) : localStorage.setItem(key, value); } catch { return null; } };
 const bytes = Uint8Array.from(atob('__WASM__'), c => c.charCodeAt(0));
 /*__NET__*/
-const {instance: {exports: w}} = await WebAssembly.instantiate(bytes, {});
+const {instance: {exports: w}} = await (async () => WebAssembly.instantiate(bytes, {}))()
+  .catch(() => stop('This browser cannot run WebAssembly, which the game needs. Turn off strict security or lockdown mode, or try another browser.'));
 // Offsets mirror main.blood.
 const U0 = 32, US = 32, UNITS = 12, G0 = 416, P0 = 576, T0 = 4076, SIDE = 97, N = T0 + SIDE * SIDE, WATER = -1.1;
 const sp = w.blood_alloc(N * 4, 16) >>> 0, ip = w.blood_alloc(576, 16) >>> 0;
@@ -86,8 +108,8 @@ const gamepad = () => [...navigator.getGamepads()].find(Boolean);
 const padBits = pad => pad ? pad.buttons.reduce((m, b, i) => m | (b.pressed ? 1 << i : 0), 0) : 0;
 // The room code alone fixes the forest, so it is known before anyone connects.
 const clean = text => (text || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
-const params = new URLSearchParams(location.search), code = clean(params.get('room'));
-let hosting = params.has('host');
+const params = new URLSearchParams(location.search), asked = params.get('room'), code = clean(asked).length === 5 ? clean(asked) : '';
+let hosting = params.has('host') && !!code;
 const seed = code ? [...code].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 1000003, 7) : Math.floor(Math.random() * 1e9);
 w.init(sp, N, seed, 0, 0, 4);
 const sim = {state, step: (inputs, humans) => { new Float32Array(w.memory.buffer, ip, 144).set(inputs); w.step(sp, N, ip, 144, humans); }};
@@ -104,9 +126,13 @@ const setAlpha = w.world_alpha; // `w` is a width inside the foliage code
 const dice = () => mem(Float64Array, [1 + Math.floor(Math.random() * 2147483646)]);
 
 const cv = $('c');
-const R = new THREE.WebGLRenderer({canvas: cv, powerPreference: 'high-performance'});
+let R;
+try { R = new THREE.WebGLRenderer({canvas: cv, powerPreference: 'high-performance'}); }
+catch { stop('This game needs WebGL 2, which is off or missing here. Turn on hardware acceleration in your browser settings, or try another browser or computer.'); }
 R.setPixelRatio(Math.min(devicePixelRatio, 1.25)); R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFSoftShadowMap;
 R.toneMapping = THREE.ACESFilmicToneMapping;
+// Shader logs are null while the graphics card is reset, which three.js cannot read.
+R.debug.checkShaderErrors = false;
 const scene = new THREE.Scene(); scene.fog = new THREE.FogExp2('#b4c3b0', 0.013);
 const cam = new THREE.PerspectiveCamera(74, 16 / 9, 0.03, 600); cam.rotation.order = 'YXZ'; scene.add(cam);
 const sun = new THREE.DirectionalLight('#ffd69a', 3.6); sun.castShadow = true;
@@ -119,6 +145,8 @@ const PH = 'https://dl.polyhaven.org/file/ph-assets';
 const manager = new THREE.LoadingManager();
 manager.setURLModifier(u => u.replace(/\/Models\/gltf\/1k\/([^/]+)\/textures\//, '/Models/jpg/1k/$1/'));
 const tl = new THREE.TextureLoader(), gl = new GLTFLoader(manager);
+let files = 0;
+manager.onProgress = THREE.DefaultLoadingManager.onProgress = () => { files++; if (!window.ready && !window.failed && $('anyway').hidden) $('load').textContent = `Loading the forest... ${files} files`; };
 const model = async name => (await gl.loadAsync(`${PH}/Models/gltf/1k/${name}/${name}_1k.gltf`)).scene;
 // Builds one photographic spray of foliage from the twigs or leaves on a scanned tree's texture sheet.
 async function spray(id, part, crops, count, fan) {
@@ -314,6 +342,12 @@ async function build() {
   return {rifle, pistol, soldierGlb, water};
 }
 
+// A phone would download the whole forest only to find it cannot be played by touch.
+if (matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) {
+  $('load').textContent = 'There are no touch controls. Wildwood needs a computer with a keyboard and mouse, or a controller. Open this link there.';
+  await new Promise(done => { $('anyway').hidden = false; $('anyway').onclick = done; });
+  $('anyway').hidden = true; $('load').textContent = 'Loading the forest...';
+}
 const {rifle, pistol, soldierGlb, water} = await build();
 
 // Point a weapon's long axis away from the camera and give it a real-world length.
@@ -586,7 +620,7 @@ composer.addPass(new OutputPass());
 const LEVELS = [{name: 'High', ratio: 1.25, bloom: true, shafts: true, shadows: true, grass: 1, reach: 1},
   {name: 'Medium', ratio: 1, bloom: false, shafts: true, shadows: true, grass: 0.6, reach: 0.8},
   {name: 'Low', ratio: 0.75, bloom: false, shafts: false, shadows: false, grass: 0.3, reach: 0.65}];
-let chosen = localStorage.getItem('wildwood-graphics') ?? 'Auto', level = LEVELS[0], slow = 0;
+let chosen = store('wildwood-graphics') ?? 'Auto', level = LEVELS[0], slow = 0;
 function graphics(next) {
   level = next;
   const ratio = Math.min(devicePixelRatio, level.ratio);
@@ -600,6 +634,7 @@ graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]);
 const rules = {mode: 0, size: 4, time: 4};
 let yaw = 0, pitch = 0, firing = false, aiming = false, clicked = false, playing = false, paused = false, demo = false, recoil = 0, seenShot = -1000;
 let my = 0, net = null, room = null, roster = new Map(), hostId = null, sendState = null, sendLobby = null, running = false, message = '', hostGone = null, heard = 0, players = [];
+if (asked !== null && !code) message = 'That link has no valid room code. Ask for it again, or play with bots.';
 let ac = null, noise = null, rainGain = null;
 const keys = new Set();
 function burst(volume, cutoff, length) {
@@ -613,7 +648,9 @@ function burst(volume, cutoff, length) {
 for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => ac?.resume());
 function audio() {
   if (ac) return;
-  ac = new AudioContext(); noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+  // No sound is better than no match: some machines and browser settings refuse audio altogether.
+  try { ac = new AudioContext(); } catch { return; }
+  noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
   const samples = mem(Float32Array, noise.length), rng = dice();
   w.world_noise(rng.p, rng.n, samples.p, samples.n); noise.getChannelData(0).set(samples.a); samples.free(); rng.free();
   const bed = (cutoff, level) => { const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(); src.buffer = noise; src.loop = true; f.type = 'lowpass'; f.frequency.value = cutoff; g.gain.value = level; src.connect(f).connect(g).connect(ac.destination); src.start(); return g; };
@@ -629,28 +666,30 @@ function enter() {
   w.hud_enter(sp, N, hudAt + 80 * 8, 31);
 }
 function newMatch() { w.init(sp, N, seed, ticksFor(), rules.mode, Math.max(rules.size, ...taken().map(s => s % 6 + 1))); }
-function start(watch = false) { demo = watch; my = 0; roster.clear(); newMatch(); enter(); if (!watch) lock(); }
-const lock = () => cv.requestPointerLock()?.catch?.(() => {});
+function start(watch = false) { message = ''; demo = watch; my = 0; roster.clear(); newMatch(); enter(); if (!watch) lock(); }
+const lock = () => cv.requestPointerLock?.()?.catch?.(() => {});
 function screen() {
-  document.activeElement?.blur();
   const flags = playing | paused << 1 | !!code << 2 | hosting << 3, shown = w.hud_menu_shown(flags, rules.mode);
   const [mode, size, time, status] = words(w.hud_menu_text(flags, rules.mode, rules.size, rules.time, hudAt + 8 * 160, 4096));
   $('menu').style.display = shown & 1 ? '' : 'none';
+  // Only in play: keyboard and gamepad users keep their place while they work the menu.
+  if (!(shown & 1)) document.activeElement?.blur();
   ['paused', 'home', 'lobby', 'rules', 'go', 'team'].forEach((id, i) => $(id).hidden = !(shown & 2 << i));
   $('mode').textContent = mode; $('size').textContent = size; $('time').textContent = time;
   $('quality').textContent = `Graphics: ${chosen}`;
-  $('load').textContent = message || status;
+  $('load').textContent = window.failed || message || status;
 }
 const change = (which, key) => () => { rules[key] = w.hud_next(which, rules[key]); screen(); tellLobby(); };
 $('mode').onclick = change(0, 'mode');
 $('size').onclick = change(1, 'size');
 $('time').onclick = change(2, 'time');
 $('quality').onclick = () => { const names = ['Auto', ...LEVELS.map(l => l.name)]; chosen = names[(names.indexOf(chosen) + 1) % names.length];
-  localStorage.setItem('wildwood-graphics', chosen); graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]); screen(); };
+  store('wildwood-graphics', chosen); graphics(LEVELS.find(l => l.name === chosen) ?? LEVELS[0]); screen(); };
 $('play').onclick = () => start();
 $('watch').onclick = () => start(true);
-$('hostb').onclick = () => { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; location.search = `?room=${[...crypto.getRandomValues(new Uint8Array(5))].map(n => a[n % 32]).join('')}&host=1`; };
-$('joinb').onclick = () => { const c = clean($('code').value); if (c.length === 5) location.search = `?room=${c}`; else { message = 'A room code has 5 letters or numbers'; screen(); } };
+const noRtc = () => { message = 'Online play needs WebRTC, which this browser or an extension has turned off'; screen(); };
+$('hostb').onclick = () => { if (!window.RTCPeerConnection) return noRtc(); const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; location.search = `?room=${[...crypto.getRandomValues(new Uint8Array(5))].map(n => a[n % 32]).join('')}&host=1`; };
+$('joinb').onclick = () => { if (!window.RTCPeerConnection) return noRtc(); const c = clean($('code').value); if (c.length === 5) location.search = `?room=${c}`; else { message = 'A room code has 5 letters or numbers'; screen(); } };
 $('code').onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') $('joinb').click(); };
 $('copy').onclick = () => { const link = `${location.origin}${location.pathname}?room=${code}`; navigator.clipboard?.writeText(link).then(() => message = 'Link copied', () => message = link).finally(screen); };
 addEventListener('pagehide', () => room?.leave());
@@ -681,7 +720,7 @@ async function online() {
   const {joinRoom} = await import('https://esm.run/trystero@0.27.1');
   room = joinRoom({appId: 'wildwood-forest-shooter-v1', identity: 'none'}, code);
   const data = room.makeAction('game'), talk = room.makeAction('lobby');
-  sendLobby = (m, peer) => talk.send(m, peer ? {target: peer} : undefined);
+  sendLobby = (m, peer) => talk.send(m, peer ? {target: peer} : undefined).catch(() => {});
   // A peer can vanish between two ticks; its leave event tidies up.
   sendState = (m, peer) => data.send(m, {target: peer}).catch(() => {});
   const floats = bytes => new Float32Array(bytes.slice().buffer);
@@ -690,10 +729,13 @@ async function online() {
   players = [];
   // Two browsers can each think they host (a stall, a dropped link). The newer, then bigger, room wins.
   let epoch = 0; const nonce = Math.random();
+  // followed: when a guest last showed that it plays with us.
+  let followed = -1e9;
+  const alone = () => !w.net_followed(performance.now() - followed);
   const heir = () => players[withSeats(w, players.map(p => p[1]), (p, n) => w.net_heir(p, n))];
   const lead = tick => {
     net = hostNet(w, sp, N, (peer, m) => sendState(m, peer), tick);
-    data.onMessage((bytes, {peerId}) => net.receive(peerId, floats(bytes)));
+    data.onMessage((bytes, {peerId}) => { if (roster.has(peerId)) followed = Math.max(followed, performance.now()); net.receive(peerId, floats(bytes)); });
     const waiting = new Set();
     const admit = peerId => {
       const slot = free();
@@ -706,9 +748,10 @@ async function online() {
     talk.onMessage((m, {peerId}) => {
       if (m?.switch && roster.has(peerId)) { move(peerId); screen(); }
       if (m?.resync && roster.has(peerId)) { tellLobby(); if (running) net.join(peerId, roster.get(peerId)); }
+      if (m?.follow && roster.has(peerId)) followed = Math.max(followed, performance.now());
+      // Reloading rejoins as a guest (the address has no host flag). taken: guests of another host answer a takeover.
       const theirs = m?.beacon;
-      if (!theirs) return;
-      if (w.net_outranked(epoch, roster.size, nonce, theirs[0], theirs[1], theirs[2])) location.reload(); // rejoins as a guest: the address has no host flag
+      if (alone() && (m?.taken && epoch > 0 && roster.has(peerId) || theirs && w.net_outranked(epoch, roster.size, nonce, theirs[0], theirs[1], theirs[2]))) location.reload();
     });
     room.onPeerJoin(({peerId}) => admit(peerId));
     room.onPeerLeave(({peerId}) => {
@@ -717,10 +760,13 @@ async function online() {
     });
   };
   setInterval(() => { if (hosting) sendLobby({beacon: [epoch, roster.size, nonce]}); }, 2000);
+  setInterval(() => { if (!hosting && hostId) sendLobby({follow: true}, hostId); }, 1000);
   // The host left: one guest carries the match on from the last tick it confirmed.
   const takeOver = () => {
     const tick = net.tick, ready = running && net.ready;
     if (ready) sim.state().set(net.confirmed);
+    // The others need a moment to come over before their silence means anything.
+    followed = performance.now() + 3000;
     hosting = true; epoch++; roster = new Map(players.filter(p => p[1] !== my)); running = ready;
     lead(tick); net.my = my;
     message = ready ? '' : 'The host left. You are the host now.';
@@ -736,18 +782,24 @@ async function online() {
       if (peerId !== hostId) return;
       heard = performance.now();
       const m = floats(bytes); net.receive(m);
-      if (m[0] === 3) { my = net.my; running = true; if (!playing) enter(); }
+      // ready: net.blood took a snapshot, not just something that calls itself one.
+      if (m[0] === 3 && net.ready) { my = net.my; running = true; if (!playing) enter(); }
     });
     talk.onMessage((m, {peerId}) => {
       if (hosting) return;
-      if (peerId === hostId) heard = performance.now(); else if (m?.beacon && m.beacon[0] > epoch) epoch = m.beacon[0];
-      if (m?.full) { message = 'That room is full'; return screen(); }
+      // The epoch is learned from the host alone: any other peer could name a number that breaks takeover.
+      if (peerId === hostId) { heard = performance.now(); if (m?.beacon?.[0] > epoch) epoch = m.beacon[0]; }
+      else if (m?.beacon && hostId && w.net_followed(performance.now() - heard)) sendLobby({taken: true}, peerId);
+      if (m?.full && (!hostId || peerId === hostId)) { message = 'That room is full'; return screen(); }
       if (!m?.rules || !w.net_accepts(!!hostId, peerId === hostId, peerId === heir()?.[0], performance.now() - heard)) return;
       if (hostId && peerId !== hostId) net.newHost();
-      hostId = peerId; players = m.players ?? []; Object.assign(rules, m.rules); message = '';
+      // The host is another machine too: a wrong type here would stop the game later.
+      const list = a => Array.isArray(a) ? a.slice(0, 12) : [], seat = n => Number.isInteger(n) && n >= 0 && n < 12;
+      hostId = peerId; players = list(m.players).filter(p => typeof p?.[0] === 'string' && seat(p[1])); message = '';
+      for (const [key, most] of [['mode', 3], ['size', 6], ['time', 12]]) if (Number.isInteger(m.rules[key]) && m.rules[key] >= 0 && m.rules[key] <= most) rules[key] = m.rules[key];
       if (running && !m.running) running = playing = false;
-      if (!running) my = m.you;
-      if (!playing) { $('roster').textContent = rosterText(m.slots, m.you); screen(); }
+      if (!running && seat(m.you)) my = m.you;
+      if (!playing) { $('roster').textContent = rosterText(list(m.slots).filter(seat), my); screen(); }
     });
     hostGone = () => {
       const next = heir();
@@ -771,8 +823,10 @@ async function online() {
   screen();
 }
 $('roomcode').textContent = code;
+window.ready = true; $('reload').hidden = true;
 screen();
-if (code) online().catch(e => { console.error(e); message = 'Online play could not load. Check your internet connection.'; screen(); });
+if (code && !window.RTCPeerConnection) noRtc();
+else if (code) online().catch(e => { console.error(e); message = 'Online play could not load. Check your internet connection.'; screen(); });
 
 // Gamepad menus: d-pad moves, A presses, the menu button pauses.
 let padWas = 0;
@@ -794,10 +848,17 @@ addEventListener('contextmenu', e => e.preventDefault());
 addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'Escape') pause(); if (playing && !paused && ['Space', 'KeyC', 'Tab'].includes(e.code)) e.preventDefault(); });
 addEventListener('keyup', e => keys.delete(e.code));
 addEventListener('blur', () => { keys.clear(); firing = false; aiming = false; });
+// A match played without the captured mouse (gamepad, arrow keys) must not carry on unseen.
+document.addEventListener('visibilitychange', () => { if (document.hidden && !demo) pause(); });
+addEventListener('gamepaddisconnected', () => { if (!document.pointerLockElement && !demo) pause(); });
+// three.js rebuilds everything when the context comes back.
+cv.addEventListener('webglcontextlost', () => { message = 'The graphics card reset. Waiting for it to come back; if it does not, reload.'; $('reload').hidden = false; firing = aiming = false; paused = playing; screen(); });
+cv.addEventListener('webglcontextrestored', () => { message = ''; $('reload').hidden = true; screen(); });
 
-let zoomed = false;
+let zoomed = false, ticked = 0;
 function tick() {
-  const online = !!net && running;
+  const online = !!net && running, now = performance.now();
+  heard = w.net_heard(heard, now - ticked, now); ticked = now;
   if (online && !hosting && hostId && w.net_silent(performance.now() - heard)) hostGone?.();
   // Online the match never stops; offline the menu pauses it.
   if (!online && (!playing || (paused && !demo))) return;

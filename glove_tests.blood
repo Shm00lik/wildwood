@@ -172,3 +172,72 @@ test "random finger chains always give a sound mesh" {
         glove_sound(out)
     }
 }
+
+
+// The offsets template.html reads the mesh at: 2, then 6000 vertices of 3, 3, 2 and 3 numbers.
+test "a finger is laid out where the page reads it: two balls round their joints, a tube between" {
+    // Straight up the Y axis: radius 2 at the foot, 1 at the tip, drawn 10 percent slimmer.
+    let data: Vec<f32> = []
+    let joints: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 10.0, 0.0]
+    glove_chain(mut data, 2.0, 1.0, joints)
+    let out: Vec<f32> = Vec.filled(GLOVE_LEN, 0.0)
+    glove(data.view_of(), mut out)
+    // 99 vertices to a ball, 55 to a segment; 140 and 80 triangles.
+    assert out[0] == 253.0 && out[1] == 1080.0
+    for n in 0..253u64 {
+        let x: f32 = out[2 + n * 3]
+        let y: f32 = out[3 + n * 3]
+        let z: f32 = out[4 + n * 3]
+        let nx: f32 = out[18002 + n * 3]
+        let ny: f32 = out[18003 + n * 3]
+        let nz: f32 = out[18004 + n * 3]
+        let u: f32 = out[36002 + n * 2]
+        let v: f32 = out[36003 + n * 2]
+        assert u >= -0.06 && u <= 1.06 && v >= 0.0 && v <= 1.0
+        assert out[48002 + n * 3] == 0.2 && out[48003 + n * 3] == 0.15 && out[48004 + n * 3] == 0.1
+        if n < 198 {
+            // Balls: the foot first, then the tip; the normal points away from the joint.
+            let tip: bool = n >= 99
+            let r: f32 = if tip { 0.9 } else { 1.8 }
+            let dy: f32 = y - (if tip { 10.0 } else { 0.0 })
+            assert sim_close(len3(x, dy, z), r)
+            assert sim_close(x, nx * r) && sim_close(dy, ny * r) && sim_close(z, nz * r)
+            let row: u64 = n % 99 / 11
+            let column: u64 = n % 99 % 11
+            assert sim_close(v, 1.0 - row.to_f32() / 8.0)
+            // The poles are shifted half a step, so the texture does not pinch.
+            let shift: f32 = if row == 0 { 0.05 } else if row == 8 { -0.05 } else { 0.0 }
+            assert sim_close(u, column.to_f32() / 10.0 + shift)
+            assert sim_close(ny, std.f32.cos(row.to_f32() / 8.0 * std.f32.PI))
+        } else {
+            let row: u64 = (n - 198) / 11
+            // Rows run from the tip down to the foot.
+            let radius: f32 = 0.9 + row.to_f32() / 4.0 * 0.9
+            let waist: f32 = if row == 0 || row == 4 { 1.0 } else if row == 2 { 0.9 } else { 0.929289 }
+            assert sim_close(y, 10.0 - row.to_f32() * 2.5)
+            assert sim_close(std.f32.sqrt(x * x + z * z), radius * waist)
+            assert sim_close(u, ((n - 198) % 11).to_f32() / 10.0) && sim_close(v, 1.0 - row.to_f32() / 4.0)
+            // Outward from the axis, tilted no more than the taper and waist ask.
+            assert (nx * x + nz * z) / std.f32.sqrt(x * x + z * z) > 0.9
+            assert std.f32.abs(ny) < 0.4
+        }
+    }
+    assert glove_sound(out) && glove_inside_out(out) == 0
+    // Every vertex is used by some triangle.
+    let used: Vec<u32> = Vec.filled(253, 0)
+    for i in 0..1080u64 {
+        used[out[66002 + i].to_u64()] += 1
+    }
+    let unused: u64 = 0
+    for n in 0..253u64 {
+        if used[n] == 0 {
+            unused += 1
+        }
+    }
+    // The pole row of a ball repeats one point, and one copy at each pole has no triangle.
+    assert unused == 4
+}
+
+fn len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}

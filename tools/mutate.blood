@@ -1,0 +1,217 @@
+namespace tools.mutate
+
+// Mutation testing: breaks one line of a source file at a time in a scratch copy and reports the
+// mutants that every test lets through. Golden tests are left out, since a hash catches any change
+// without saying which rule broke; pass "all" as the prefixes to include them. Run from the game folder:
+//   ..\blood.cmd run tools/mutate.blood -- main.blood [shard shards [test-prefix,prefix [earlier-log]]]
+
+struct Mutant {
+    line: u64,
+    text: str,
+}
+
+// Keeps what is left of the comment, so a mutant never lands in prose.
+fn code_end(line: str) -> u64 {
+    try { line.find("//")? } catch { std.NotFound => line.len() }
+}
+
+fn splice(line: str, from: u64, to: u64, put: str) -> str {
+    let out: str = line[0..from].clone()
+    out.push(put)
+    out.push(line[to..line.len()])
+    out
+}
+
+fn digit(b: u8) -> bool {
+    let low: u8 = '0'
+    let high: u8 = '9'
+    b >= low && b <= high
+}
+
+// The first literal with a decimal point, as (start, end); (0, 0) if there is none.
+fn literal(line: str, end: u64) -> (u64, u64) {
+    let dot: u8 = '.'
+    for i in 1..end {
+        if i + 1 < end && line.byte(i) == dot && digit(line.byte(i - 1)) && digit(line.byte(i + 1)) {
+            let from: u64 = i - 1
+            while from > 0 && digit(line.byte(from - 1)) {
+                from -= 1
+            }
+            let to: u64 = i + 1
+            while to < end && digit(line.byte(to)) {
+                to += 1
+            }
+            return (from, to)
+        }
+    }
+    (0, 0)
+}
+
+// A whole statement that can be dropped: an assignment or a call, not a binding or a block.
+fn statement(code: str) -> bool {
+    if code.is_empty() || code.ends_with("{") || code.ends_with("}") || code.ends_with(",") {
+        return false
+    }
+    for word in ["let ", "const ", "namespace ", "return", "break", "continue", "fn ", "pub ", "@", ".", "requires", "ensures"] {
+        if code.starts_with(word) {
+            return false
+        }
+    }
+    code.contains(" = ") || code.contains(" += ") || code.contains(" -= ") || code.contains(" *= ") || code.ends_with(")")
+}
+
+fn mutants(source: str) -> Vec<Mutant> {
+    let swaps: Vec<(str, str)> = [
+        (" < ", " <= "), (" <= ", " < "), (" > ", " >= "), (" >= ", " > "), (" == ", " != "), (" != ", " == "),
+        (" && ", " || "), (" || ", " && "), (" + ", " - "), (" - ", " + "), (" * ", " / "), (" / ", " * "),
+        (" += ", " -= "), (" -= ", " += "), ("min(", "max("), ("max(", "min("), ("true", "false"),
+    ]
+    let found: Vec<Mutant> = []
+    let lines = source.split("\n")
+    for n in 0..lines.len() {
+        let line: str = lines[n].replace("\r", "")
+        let end: u64 = code_end(line)
+        let code: str = line[0..end].trim().clone()
+        if code.is_empty() || code.starts_with("@") {
+            continue
+        }
+        for (old, new) in swaps {
+            let at: u64 = try { line.find(old)? } catch { std.NotFound => end }
+            if at < end {
+                found.push(Mutant { line: n, text: splice(line, at, at + old.len(), new) })
+            }
+        }
+        let (from, to) = literal(line, end)
+        if to > from {
+            let bigger: str = "(${line[from..to]} * 1.5 + 0.1)"
+            found.push(Mutant { line: n, text: splice(line, from, to, bigger) })
+        }
+        if statement(code) {
+            found.push(Mutant { line: n, text: "" })
+        }
+    }
+    found
+}
+
+fn joined(lines: Vec<str>, at: u64, put: str) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i == at {
+            out.push(put)
+        } else {
+            out.push(lines[i])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn wanted(name: str, prefixes: str) -> bool {
+    if !name.ends_with("_tests.blood") {
+        return true
+    }
+    if name == "check_tests.blood" {
+        return false
+    }
+    if prefixes == "all" {
+        return true
+    }
+    if name.contains("golden") {
+        return false
+    }
+    if prefixes.is_empty() {
+        return true
+    }
+    for p in prefixes.split(",") {
+        if name.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+fn check_tool() {
+    let m = mutants("fn f() {\n    x += 1 // a < b\n    if y < 2.5 {\n")
+    assert m.len() == 4
+    assert m[0].text == "    x -= 1 // a < b" && m[1].text == ""
+    assert m[3].text == "    if y < (2.5 * 1.5 + 0.1) {"
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    check_tool()
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out("usage: mutate.blood -- FILE [shard shards [prefixes]]\n")?
+            return 2
+        }
+        let target: str = args[0].clone()
+        let shard: u64 = if args.len() > 2 { std.num.parse_u64(args[1])? } else { 0 }
+        let shards: u64 = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 1 }
+        let prefixes: str = if args.len() > 3 { args[3].clone() } else { "" }
+        let copy: str = std.path.join(std.sys.Env.var("TEMP") ?? ".", "mutate-$target-$shard")
+        std.sys.Fs.make_dir_all(copy)?
+        let entries = std.sys.Fs.list(".")?
+        for i in 0..entries.len() {
+            let name: str = entries[i].name.clone()
+            if (name.ends_with(".blood") || name == "package.lock") && wanted(name, prefixes) {
+                let text = std.sys.Fs.read_text(name)?
+                if name == "package.blood" {
+                    text = text.replace(", common: Link { ld_flags: [\"--allow-undefined\"] }", "")
+                }
+                std.sys.write_text(std.path.join(copy, name), text)?
+            }
+        }
+        let source = std.sys.Fs.read_text(target)?
+        let lines: Vec<str> = []
+        for l in source.split("\n") {
+            lines.push(l.replace("\r", ""))
+        }
+        let all = mutants(source)
+        // The log of an earlier run, to try only what survived it.
+        let only: str = if args.len() > 4 { std.sys.Fs.read_text(args[4])?.replace("\r", "") } else { "" }
+        // A scratch copy that fails untouched would call every mutant killed.
+        let base = std.sys.command("blood")
+        for a in ["test", "--timeout", "120"] {
+            base.args.push(a.clone())
+        }
+        base.cwd = copy.clone()
+        let clean = std.sys.Process.run_status(base)?
+        if clean.status != (std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.write_out("the tests do not pass before any mutation\n${clean.stdout}${clean.stderr}")?
+            return 2
+        }
+        let killed: u64 = 0
+        let invalid: u64 = 0
+        let survived: u64 = 0
+        let i: u64 = shard
+        while i < all.len() {
+            let n: u64 = all[i].line
+            let shown: str = "$target:${n + 1}: ${lines[n].trim()}  =>  ${all[i].text.trim()}\n"
+            // By text, so that the log still applies after lines have moved.
+            if !only.is_empty() && !only.contains(": ${lines[n].trim()}  =>  ${all[i].text.trim()}\n") {
+                i += shards
+                continue
+            }
+            std.sys.write_text(std.path.join(copy, target), joined(lines, n, all[i].text))?
+            let cmd = std.sys.command("blood")
+            for a in ["test", "-x", "--timeout", "120"] {
+                cmd.args.push(a.clone())
+            }
+            cmd.cwd = copy.clone()
+            let out = std.sys.Process.run_status(cmd)?
+            if out.status == (std.sys.Exit.Code { code: 0 }) {
+                survived += 1
+                std.sys.Stdio.write_out("SURVIVED $shown")?
+            } else if out.stdout.contains("executed=") || out.stderr.contains("executed=") {
+                killed += 1
+            } else {
+                invalid += 1
+            }
+            i += shards
+        }
+        std.sys.write_text(std.path.join(copy, target), source)?
+        std.sys.Stdio.write_out("done $target shard $shard of $shards: ${all.len()} mutants, $killed killed, $survived survived, $invalid did not build\n")?
+        0
+    }
+}
