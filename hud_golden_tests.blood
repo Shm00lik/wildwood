@@ -1,0 +1,154 @@
+namespace shooter
+
+// Golden checksums of everything hud.blood hands to JavaScript, over long scripted runs. A change that
+// alters behaviour moves a number. The states are synthetic, so changes to the simulation do not.
+
+fn hud_rand(mut r: Vec<u64>, n: u64) -> u64 {
+    r[0] = (r[0] * 48271) % 2147483647
+    r[0] % n
+}
+
+fn hud_mix(h: u64, v: u64) -> u64 {
+    (h * 1000003 + v % 1000000007) % 2305843009
+}
+
+fn hud_mix_f(h: u64, v: f64) -> u64 {
+    hud_mix(h, std.f64.floor(v * 100000.0 + 100000000000.0).to_u64())
+}
+
+// One frame's worth of play. Kills per soldier stay distinct (i modulo 12), at most one kill a
+// frame and deaths never go back down.
+fn hud_golden_play(mut s: [f32], mut r: Vec<u64>) {
+    s[0] += (1 + hud_rand(mut r, 30)).to_f32()
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        s[u] = hud_rand(mut r, 80).to_f32() - 40.0
+        s[u + 2] = hud_rand(mut r, 80).to_f32() - 40.0
+        s[u + 5] = (hud_rand(mut r, 5) * 25).to_f32()
+        s[u + 7] = hud_rand(mut r, 2).to_f32()
+        s[u + 8] = hud_rand(mut r, 6).to_f32()
+        s[u + 9] = hud_rand(mut r, 13).to_f32()
+        s[u + 11] = if hud_rand(mut r, 4) == 0 { 30.0 } else { 0.0 }
+        s[u + 12] = hud_rand(mut r, 300).to_f32()
+        s[u + 13] = s[0] - hud_rand(mut r, 200).to_f32()
+        s[u + 24] = hud_rand(mut r, 3).to_f32()
+    }
+    if hud_rand(mut r, 3) == 0 {
+        let k: u64 = hud_rand(mut r, 3)
+        let v: u64 = (k + 1 + hud_rand(mut r, 11)) % 12
+        let a: u64 = U0 + k * US
+        let b: u64 = U0 + v * US
+        s[b + 21] += 1.0
+        s[b + 25] = s[a]
+        s[b + 26] = s[a + 2]
+        s[b + 31] = s[0]
+        s[a + 30] = -s[0]
+        s[a + 20] += 12.0
+    }
+    s[3] = hud_rand(mut r, 50).to_f32()
+    s[4] = hud_rand(mut r, 50).to_f32()
+    s[6] = if hud_rand(mut r, 10) == 0 { 1.0 } else { 0.0 }
+    s[11] = hud_rand(mut r, 10).to_f32() / 10.0
+    s[12] = hud_rand(mut r, 20).to_f32()
+    s[13] = hud_rand(mut r, 20).to_f32()
+    s[20] = hud_rand(mut r, 64).to_f32()
+    s[21] = hud_rand(mut r, 12).to_f32()
+    s[22] = hud_rand(mut r, 13).to_f32() - 1.0
+}
+
+test "hud golden: frames in every mode" {
+    let got: Vec<u64> = []
+    for mode in 0..4 {
+        let size: u64 = if mode == 1 { 4 } else if mode == 3 { 3 } else { 6 }
+        let s: Vec<f32> = Vec.filled(T0 + SIDE * SIDE, 0.0)
+        let mem: Vec<f64> = Vec.filled(31, 0.0)
+        let args: Vec<f64> = Vec.filled(6, 0.0)
+        let out: Vec<f64> = Vec.filled(64, 0.0)
+        let text: Vec<u8> = Vec.filled(4096, 0)
+        let r: Vec<u64> = Vec.filled(1, 12345 + mode)
+        s[15] = mode.to_f32()
+        s[19] = size.to_f32()
+        s[2] = if mode == 2 { 0.0 } else { 14400.0 }
+        for i in 0..UNITS {
+            s[U0 + i * US + 6] = (i / 6).to_f32()
+            s[U0 + i * US + 20] = i.to_f32()
+        }
+        hud_enter(s, mut mem)
+        let h: u64 = 0
+        for frame in 0..600 {
+            hud_golden_play(mut s, mut r)
+            args[0] = (hud_rand(mut r, 8) / 7).to_f64()
+            args[1] = (if hud_rand(mut r, 4) == 0 { hud_rand(mut r, 64) } else { 2 }).to_f64()
+            args[2] = hud_rand(mut r, 600).to_f64() / 100.0
+            args[3] = hud_rand(mut r, 1000).to_f64() / 10.0
+            args[4] = hud_rand(mut r, 2).to_f64()
+            args[5] = (frame * 400).to_f64()
+            let n: u32 = hud_frame(s, args, mut mem, mut out, mut text)
+            h = hud_mix(h, n.to_u64())
+            for i in 0..n.to_u64() {
+                h = hud_mix(h, text[i].to_u64())
+            }
+            for i in 0..out.len() {
+                h = hud_mix_f(h, out[i])
+            }
+            for i in 0..mem.len() {
+                h = hud_mix_f(h, mem[i])
+            }
+        }
+        got.push(h)
+    }
+    assert got[0] == 1077954320
+    assert got[1] == 198332571
+    assert got[2] == 1082938914
+    assert got[3] == 1543520155
+}
+
+test "hud golden: input, look, pad, menu, rules and fps" {
+    let r: Vec<u64> = Vec.filled(1, 99)
+    let raw: Vec<f64> = Vec.filled(14, 0.0)
+    let out: Vec<f64> = Vec.filled(16, 0.0)
+    let io: Vec<f64> = Vec.filled(2, 0.0)
+    let fps: Vec<f64> = Vec.filled(2, 60.0)
+    let pad: Vec<f64> = Vec.filled(3, 0.0)
+    let text: Vec<u8> = Vec.filled(256, 0)
+    let h: u64 = 0
+    for _ in 0..3000 {
+        for i in 0..4 {
+            raw[i] = hud_rand(mut r, 201).to_f64() / 100.0 - 1.0
+        }
+        raw[4] = hud_rand(mut r, 131072).to_f64()
+        raw[5] = hud_rand(mut r, 32768).to_f64()
+        for i in 6..9 {
+            raw[i] = (hud_rand(mut r, 4) / 3).to_f64()
+        }
+        raw[9] = hud_rand(mut r, 600).to_f64() / 100.0
+        raw[10] = hud_rand(mut r, 281).to_f64() / 100.0 - 1.4
+        raw[11] = hud_rand(mut r, 100).to_f64() / 500.0
+        raw[12] = (hud_rand(mut r, 5) + 3).to_f64() / 7.0
+        raw[13] = hud_rand(mut r, 2).to_f64()
+        hud_input(raw, mut out)
+        for i in 0..16 {
+            h = hud_mix_f(h, out[i])
+        }
+        hud_look(mut io, hud_rand(mut r, 4001).to_f64() - 2000.0, hud_rand(mut r, 4001).to_f64() - 2000.0, hud_rand(mut r, 2).to_u32())
+        h = hud_mix_f(hud_mix_f(h, io[0]), io[1])
+        let slower: u32 = hud_fps(mut fps, hud_rand(mut r, 60).to_f64() / 100.0, hud_rand(mut r, 2).to_u32(), hud_rand(mut r, 3).to_u32())
+        h = hud_mix_f(hud_mix_f(hud_mix(h, slower.to_u64()), fps[0]), fps[1])
+        let count: u64 = hud_rand(mut r, 8)
+        let at: i32 = if count == 0 { -1 } else { hud_rand(mut r, count + 1).to_i64().to_i32() - 1 }
+        let main: i32 = if count == 0 { -1 } else { hud_rand(mut r, count + 1).to_i64().to_i32() - 1 }
+        hud_pad(hud_rand(mut r, 65536).to_u32(), hud_rand(mut r, 65536).to_u32(), hud_rand(mut r, 2).to_u32(), hud_rand(mut r, 2).to_u32(), count.to_u32(), at, main, mut pad)
+        for i in 0..3 {
+            h = hud_mix_f(h, pad[i])
+        }
+        let flags: u32 = hud_rand(mut r, 16).to_u32()
+        let mode: u32 = hud_rand(mut r, 4).to_u32()
+        h = hud_mix(h, hud_menu_shown(flags, mode).to_u64())
+        let n: u32 = hud_menu_text(flags, mode, hud_rand(mut r, 5).to_u32() + 2, hud_rand(mut r, 13).to_u32(), mut text)
+        for i in 0..n.to_u64() {
+            h = hud_mix(h, text[i].to_u64())
+        }
+        h = hud_mix(h, hud_next(hud_rand(mut r, 3).to_u32(), hud_rand(mut r, 13).to_u32()).to_u64())
+    }
+    assert h == 358444041
+}

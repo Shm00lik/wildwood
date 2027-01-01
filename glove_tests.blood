@@ -1,0 +1,174 @@
+namespace shooter
+
+// The mesh is handed straight to three.js: a bad index or a zero-length normal is a visible glitch.
+
+const GLOVE_LEN: u64 = 96002
+
+// A glove chain as template.html packs it: colour, slim, radii, joint count, joints.
+fn glove_chain(mut data: Vec<f32>, r0: f32, r1: f32, joints: [f32]) {
+    data.push(0.2)
+    data.push(0.15)
+    data.push(0.1)
+    data.push(0.9)
+    data.push(r0)
+    data.push(r1)
+    data.push((joints.len() / 3).to_f32())
+    for i in 0..joints.len() {
+        data.push(joints[i])
+    }
+}
+
+// The left hand's fingers, thumb and wrist from template.html.
+fn glove_left_hand() -> Vec<f32> {
+    let d: Vec<f32> = []
+    let a: [f32; 6] = [-0.046, -0.026, 0.038, -0.008, -0.002, -0.052]
+    glove_chain(mut d, 0.017, 0.013, a)
+    let b: [f32; 12] = [-0.008, -0.002, -0.052, 0.017, 0.012, -0.058, 0.022, 0.035, -0.06, 0.014, 0.051, -0.06]
+    glove_chain(mut d, 0.012, 0.0095, b)
+    let c: [f32; 12] = [-0.04, -0.01, 0.03, -0.035, 0.022, 0.002, -0.029, 0.04, -0.026, -0.024, 0.047, -0.047]
+    glove_chain(mut d, 0.016, 0.009, c)
+    d
+}
+
+fn glove_unit(out: [f32], n: u64) -> bool {
+    let x: f32 = out[NRM + n * 3]
+    let y: f32 = out[NRM + n * 3 + 1]
+    let z: f32 = out[NRM + n * 3 + 2]
+    std.f32.abs(std.f32.sqrt(x * x + y * y + z * z) - 1.0) < 0.001
+}
+
+// Every vertex finite with a unit normal, every index naming a vertex that exists.
+fn glove_sound(out: [f32]) -> bool {
+    let verts: u64 = out[0].to_u64()
+    let indices: u64 = out[1].to_u64()
+    if indices % 3 != 0 || indices > IDX_CAP || verts > GLOVE_VERTS {
+        return false
+    }
+    for n in 0..verts {
+        for k in 0..3 {
+            if !std.f32.is_finite(out[POS + n * 3 + k]) {
+                return false
+            }
+        }
+        if !glove_unit(out, n) {
+            return false
+        }
+    }
+    for i in 0..indices {
+        let v: f32 = out[IDX + i]
+        if v < 0.0 || v >= out[0] || v != std.f32.floor(v) {
+            return false
+        }
+    }
+    true
+}
+
+const IDX_CAP: u64 = GLOVE_LEN - IDX
+
+// How many triangles face against the normals stored at their corners.
+fn glove_inside_out(out: [f32]) -> u64 {
+    let bad: u64 = 0
+    for f in 0..out[1].to_u64() / 3 {
+        let a: u64 = out[IDX + f * 3].to_u64()
+        let b: u64 = out[IDX + f * 3 + 1].to_u64()
+        let c: u64 = out[IDX + f * 3 + 2].to_u64()
+        let ux: f32 = out[POS + c * 3] - out[POS + b * 3]
+        let uy: f32 = out[POS + c * 3 + 1] - out[POS + b * 3 + 1]
+        let uz: f32 = out[POS + c * 3 + 2] - out[POS + b * 3 + 2]
+        let wx: f32 = out[POS + a * 3] - out[POS + b * 3]
+        let wy: f32 = out[POS + a * 3 + 1] - out[POS + b * 3 + 1]
+        let wz: f32 = out[POS + a * 3 + 2] - out[POS + b * 3 + 2]
+        let nx: f32 = uy * wz - uz * wy
+        let ny: f32 = uz * wx - ux * wz
+        let nz: f32 = ux * wy - uy * wx
+        let dot: f32 = nx * (out[NRM + a * 3] + out[NRM + b * 3] + out[NRM + c * 3]) + ny * (out[NRM + a * 3 + 1] + out[NRM + b * 3 + 1] + out[NRM + c * 3 + 1]) + nz * (out[NRM + a * 3 + 2] + out[NRM + b * 3 + 2] + out[NRM + c * 3 + 2])
+        if dot <= 0.0 {
+            bad += 1
+        }
+    }
+    bad
+}
+
+test "the real hand builds a sound mesh facing outwards, coloured per chain" {
+    let out: Vec<f32> = Vec.filled(GLOVE_LEN, 0.0)
+    glove(glove_left_hand(), mut out)
+    assert out[0] == 10.0 * 99.0 + 7.0 * 55.0
+    assert glove_sound(out)
+    assert glove_inside_out(out) == 0
+    for n in 0..out[0].to_u64() {
+        assert out[COL + n * 3] == 0.2 && out[COL + n * 3 + 1] == 0.15 && out[COL + n * 3 + 2] == 0.1
+        assert out[UVS + n * 2] >= -0.06 && out[UVS + n * 2] <= 1.06 && out[UVS + n * 2 + 1] >= 0.0 && out[UVS + n * 2 + 1] <= 1.0
+    }
+}
+
+test "building again into the same buffer gives the same mesh" {
+    let once: Vec<f32> = Vec.filled(GLOVE_LEN, 0.0)
+    glove(glove_left_hand(), mut once)
+    let twice: Vec<f32> = once.view_of().to_vec()
+    glove(glove_left_hand(), mut twice)
+    for i in 0..once.len() {
+        assert once[i] == twice[i]
+    }
+}
+
+test "no chains, and a lone joint, build nothing and one ball" {
+    let out: Vec<f32> = Vec.filled(GLOVE_LEN, 7.0)
+    let none: Vec<f32> = []
+    glove(none, mut out)
+    assert out[0] == 0.0 && out[1] == 0.0 && out[2] == 7.0
+    let one: Vec<f32> = []
+    let joint: [f32; 3] = [0.5, 0.5, 0.5]
+    glove_chain(mut one, 0.02, 0.01, joint)
+    glove(one, mut out)
+    assert out[0] == 99.0
+    assert glove_sound(out)
+    // Every ball vertex sits one radius from the joint.
+    for n in 0..99 {
+        let d: f32 = dist(out[POS + n * 3] - 0.5, out[POS + n * 3 + 1] - 0.5, out[POS + n * 3 + 2] - 0.5)
+        assert std.f32.abs(d - 0.018) < 0.0001
+    }
+}
+
+// The segment's quaternion has no shortest turn for a finger pointing straight down.
+test "fingers along every axis, straight down included, stay sound" {
+    let ends: [f32; 18] = [0.1, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, -0.1]
+    for i in 0..6 {
+        let joints: [f32; 6] = [0.0, 0.0, 0.0, ends[i * 3], ends[i * 3 + 1], ends[i * 3 + 2]]
+        let d: Vec<f32> = []
+        glove_chain(mut d, 0.02, 0.01, joints)
+        let out: Vec<f32> = Vec.filled(GLOVE_LEN, 0.0)
+        glove(d, mut out)
+        assert glove_sound(out)
+        assert glove_inside_out(out) == 0
+        // The last 55 vertices are the segment: each row's ring lies across the axis, between the joints.
+        for n in 198..253 {
+            let along: f32 = (out[POS + n * 3] * ends[i * 3] + out[POS + n * 3 + 1] * ends[i * 3 + 1] + out[POS + n * 3 + 2] * ends[i * 3 + 2]) / 0.01
+            assert along >= -0.001 && along <= 1.001
+        }
+    }
+}
+
+test "random finger chains always give a sound mesh" {
+    verify.property(seed: 71, trials: 60) { mut t =>
+        let d: Vec<f32> = []
+        for _ in 0..1 + t.pick(3) {
+            let joints: Vec<f32> = []
+            let at: [f32; 3] = [0.0, 0.0, 0.0]
+            for _ in 0..1 + t.pick(4) {
+                // Each joint at least a centimetre on from the last, in any direction.
+                let axis: u64 = t.pick(3)
+                for k in 0..3 {
+                    at[k] += (t.pick(41).to_f32() - 20.0) * 0.001
+                }
+                at[axis] += if t.bool() { 0.05 } else { -0.05 }
+                for k in 0..3 {
+                    joints.push(at[k])
+                }
+            }
+            glove_chain(mut d, 0.005 + t.pick(20).to_f32() * 0.001, 0.005 + t.pick(20).to_f32() * 0.001, joints)
+        }
+        let out: Vec<f32> = Vec.filled(GLOVE_LEN, 0.0)
+        glove(d, mut out)
+        glove_sound(out)
+    }
+}

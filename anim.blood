@@ -107,7 +107,9 @@ fn dist(x: f32, y: f32, z: f32) -> f32 {
 }
 
 // Hand offset partway through a reload; keys are [progress, x, y, z] rows.
-fn path(mut v: [f32], at: u64, p: f32, keys: [f32]) {
+fn path(mut v: [f32], at: u64, p: f32, keys: [f32])
+requires keys.len() >= 8 && keys.len() % 4 == 0
+{
     let rows: u64 = keys.len() / 4
     let b: u64 = loop (i: u64 = 1) {
         if i < rows - 1 && keys[i * 4] < p {

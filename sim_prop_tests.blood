@@ -1,0 +1,141 @@
+namespace shooter
+
+// Rules that must hold whatever anybody presses.
+
+// A finite but possibly silly number, as a peer could send.
+fn sim_silly(mut t: std.Tape) -> f32 {
+    match t.pick(8) {
+        0 => 0.0,
+        1 => 1.0,
+        2 => -1.0,
+        3 => 0.5,
+        4 => (t.pick(2000).to_f32() - 1000.0) / 100.0,
+        5 => 300000000000000000000000000000000000000.0,
+        6 => -300000000000000000000000000000000000000.0,
+        _ => 1.0,
+    }
+}
+
+fn sim_sane(s: [f32]) -> bool {
+    for i in 0..P0 {
+        if !std.f32.is_finite(s[i]) {
+            return false
+        }
+    }
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        if s[u + 5] < 0.0 || s[u + 5] > 100.0 || std.f32.abs(s[u]) > 46.0 || std.f32.abs(s[u + 2]) > 46.0 {
+            return false
+        }
+        if s[u + 8] < 0.0 || s[u + 8] > 5.0 || s[u + 9] < 0.0 || s[u + 9] > 12.0 || s[u + 24] < 0.0 || s[u + 24] > 2.0 {
+            return false
+        }
+        let stance: f32 = s[u + 18]
+        if stance != 0.0 && stance != 1.0 && stance != 2.0 {
+            return false
+        }
+        if s[u + 5] > 0.0 && s[u + 1] < ground(s, s[u], s[u + 2]) - 0.3 {
+            return false
+        }
+    }
+    true
+}
+
+test "random humans among bots never break the rules of any mode" {
+    let reach_seen = verify.ReachTracker.new()
+    for name in ["shot", "hit", "death", "grenade burst", "new match", "slide", "in the air"] {
+        reach_seen.expect(.Sometimes, name)
+    }
+    verify.property(seed: 20260101, trials: 6) { mut t =>
+        let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+        let mode: u32 = t.pick(4).to_u32()
+        let size: u32 = t.pick(6).to_u32() + 1
+        new_match(mut s, t.pick(60000).to_u32(), 600, mode, size)
+        let humans: u32 = t.pick(4096).to_u32()
+        let input: Vec<f32> = Vec.filled(144, 0.0)
+        let ok: bool = true
+        for tick in 0..1200 {
+            if tick % 20 == 0 {
+                for i in 0..UNITS {
+                    let k: u64 = i * 12
+                    input[k + SIM_IN_STRAFE] = sim_silly(mut t)
+                    input[k + SIM_IN_FORWARD] = sim_silly(mut t)
+                    input[k + SIM_IN_YAW] = sim_silly(mut t)
+                    input[k + SIM_IN_PITCH] = sim_silly(mut t)
+                    let buttons: u64 = t.pick(256)
+                    for b in 0..8 {
+                        input[k + 4 + b] = if (buttons >> b.to_u32()) & 1 == 1 { 1.0 } else { 0.0 }
+                    }
+                }
+            }
+            let was: f32 = s[0]
+            let blue: f32 = s[3]
+            let red: f32 = s[4]
+            advance(mut s, input.view_of(), humans)
+            reach_seen.sometimes("new match", s[0] < was)
+            // Scores only go up within a match.
+            ok = ok && (s[0] < was || s[3] >= blue && s[4] >= red)
+            if tick % 7 == 0 {
+                ok = ok && sim_sane(s)
+                for i in 0..UNITS {
+                    let u: u64 = U0 + i * US
+                    reach_seen.sometimes("shot", s[u + 13] > 0.0)
+                    reach_seen.sometimes("hit", s[u + 5] > 0.0 && s[u + 5] < 100.0)
+                    reach_seen.sometimes("death", s[u + 21] > 0.0)
+                    reach_seen.sometimes("slide", s[u + 18] == 2.0)
+                    reach_seen.sometimes("in the air", s[u + 17] > 0.0)
+                }
+                reach_seen.sometimes("grenade burst", s[G0 + 8] > 0.0)
+            }
+            if !ok {
+                break
+            }
+        }
+        ok
+    }
+    reach_seen.assert_all()
+}
+
+test "hosts and guests stay identical under any inputs" {
+    verify.property(seed: 77, trials: 10) { mut t =>
+        let host: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+        let guest: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+        let mode: u32 = t.pick(4).to_u32()
+        new_match(mut host, t.pick(1000).to_u32(), 0, mode, 6)
+        new_match(mut guest, 0, 0, 0, 1)
+        let join: u64 = t.pick(300)
+        let input: Vec<f32> = Vec.filled(144, 0.0)
+        for tick in 0..600 {
+            if tick % 30 == 0 {
+                for i in 0..144 {
+                    input[i] = t.pick(3).to_f32() - 1.0
+                }
+            }
+            if tick == join {
+                for i in 0..SIM_LEN {
+                    guest[i] = host[i]
+                }
+            }
+            advance(mut host, input.view_of(), 5)
+            if tick >= join {
+                advance(mut guest, input.view_of(), 5)
+            }
+        }
+        same(host, guest)
+    }
+}
+
+test "a bullet never travels further than it was asked to" {
+    let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    new_match(mut s, 8, 0, 0, 6)
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let x: f32 = t.pick(920).to_f32() / 10.0 - 46.0
+        let z: f32 = t.pick(920).to_f32() / 10.0 - 46.0
+        let yaw: f32 = t.pick(628).to_f32() / 100.0
+        let pitch: f32 = t.pick(280).to_f32() / 100.0 - 1.4
+        let far: f32 = t.pick(900).to_f32() / 10.0
+        let cp: f32 = std.f32.cos(pitch)
+        let got: f32 = reach(s, x, ground(s, x, z) + 1.62, z, -std.f32.sin(yaw) * cp, std.f32.sin(pitch), -std.f32.cos(yaw) * cp, far)
+        got <= far && got >= 0.0
+    }
+}

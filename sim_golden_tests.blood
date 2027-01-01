@@ -1,0 +1,57 @@
+namespace shooter
+
+// Pins the simulation bit for bit: six bots and six scripted humans through 5000 ticks of each mode,
+// with the state hashed every 100. Any change of behaviour changes a number here, so only change one
+// together with a rule you meant to change. Values are from the native Windows build (libm sin/cos).
+
+@overflow(wrap)
+fn sim_hash(seed: u64, s: [f32]) -> u64 {
+    let h: u64 = seed
+    for i in 0..s.len() {
+        h = (h + std.f32.to_bits(s[i]).to_u64()) * 1099511628211
+    }
+    h
+}
+
+// Every button gets pressed: each human runs, turns, shoots, reloads, jumps, slides, swaps and throws
+// on its own rhythm.
+fn sim_play(mode: u32) -> u64 {
+    let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    new_match(mut s, 12345, 4000, mode, 6)
+    let input: Vec<f32> = Vec.filled(144, 0.0)
+    let h: u64 = 1469598103934665603
+    for t in 0..5000u64 {
+        for i in [0u64, 2, 4, 6, 8, 10] {
+            let k: u64 = i * 12
+            let c: u64 = t + i * 37
+            input[k + SIM_IN_STRAFE] = if c % 400 < 100 { 1.0 } else if c % 400 < 150 { -1.0 } else { 0.0 }
+            input[k + SIM_IN_FORWARD] = 1.0
+            input[k + SIM_IN_YAW] = (c % 900).to_f32() / 140.0 + (if i < 6 { 0.0 } else { PI })
+            input[k + SIM_IN_PITCH] = (c % 200).to_f32() / 1000.0 - 0.1
+            for (button, period, down) in [(SIM_IN_FIRE, 30u64, 3u64), (SIM_IN_RELOAD, 611, 2), (SIM_IN_SPRINT, 300, 180), (SIM_IN_JUMP, 97, 2), (SIM_IN_CROUCH, 250, 60), (SIM_IN_SWAP, 433, 2), (SIM_IN_NADE, 317, 2), (SIM_IN_AIM, 500, 100)] {
+                input[k + button] = if c % period < down { 1.0 } else { 0.0 }
+            }
+        }
+        advance(mut s, input.view_of(), 1365)
+        if t % 100 == 0 {
+            h = sim_hash(h, s)
+        }
+    }
+    sim_hash(h, s)
+}
+
+test "golden: team deathmatch" {
+    assert sim_play(0) == 30980222164158394
+}
+
+test "golden: moving zone" {
+    assert sim_play(1) == 4879621243720860662
+}
+
+test "golden: battle royale" {
+    assert sim_play(2) == 10189225755373260699
+}
+
+test "golden: free for all" {
+    assert sim_play(3) == 5438869247741878965
+}

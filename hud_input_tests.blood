@@ -1,0 +1,236 @@
+namespace shooter
+
+// Keyboard, mouse and gamepad to a soldier's inputs.
+
+// Playing, looking level and north, nothing pressed.
+fn hud_raw() -> Vec<f64> {
+    let raw: Vec<f64> = Vec.filled(14, 0.0)
+    raw[12] = 1.0
+    raw
+}
+
+fn hud_read(raw: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(16, 0.0)
+    read_input(raw, mut out)
+    out
+}
+
+fn hud_near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000001
+}
+
+test "hud: each key drives exactly its own input" {
+    // key bit, input it sets (keys are in the order of KEYS in template.html)
+    let buttons: Vec<(u32, u64)> = [(8, 4), (9, 5), (10, 6), (11, 7), (12, 8), (13, 9), (14, 10)]
+    for pair in buttons {
+        let raw = hud_raw()
+        raw[5] = (1u32 << pair.0).to_f64()
+        let out = hud_read(raw)
+        for i in 0..12 {
+            assert out[i] == (if i == pair.1 { 1.0 } else { 0.0 })
+        }
+    }
+}
+
+test "hud: each pad button drives exactly its own input" {
+    // pad button (standard layout), input it sets
+    let buttons: Vec<(u32, u64)> = [(7, 4), (2, 5), (10, 6), (0, 7), (1, 8), (3, 9), (5, 10), (6, 11)]
+    for pair in buttons {
+        let raw = hud_raw()
+        raw[4] = (1u32 << pair.0).to_f64()
+        let out = hud_read(raw)
+        for i in 0..12 {
+            assert out[i] == (if i == pair.1 { 1.0 } else { 0.0 })
+        }
+    }
+}
+
+test "hud: WASD moves, opposite keys cancel, arrows turn and look" {
+    let raw = hud_raw()
+    raw[5] = 1.0
+    assert hud_read(raw)[0] == 1.0
+    raw[5] = 2.0
+    assert hud_read(raw)[0] == -1.0
+    raw[5] = 4.0
+    assert hud_read(raw)[1] == 1.0
+    raw[5] = 8.0
+    assert hud_read(raw)[1] == -1.0
+    raw[5] = 15.0
+    assert hud_read(raw)[0] == 0.0 && hud_read(raw)[1] == 0.0
+    // Right turns clockwise (yaw down), up looks up.
+    raw[5] = 16.0
+    assert hud_near(hud_read(raw)[12], -0.035)
+    raw[5] = 32.0
+    assert hud_near(hud_read(raw)[12], 0.035)
+    raw[5] = 64.0
+    assert hud_near(hud_read(raw)[13], 0.02)
+    raw[5] = 128.0
+    assert hud_near(hud_read(raw)[13], -0.02)
+}
+
+test "hud: sticks have a dead zone of 0.15 and pass the rest through" {
+    for v in [-0.15f64, -0.1, 0.0, 0.1, 0.15] {
+        let raw = hud_raw()
+        for i in 0..4 {
+            raw[i] = v
+        }
+        let out = hud_read(raw)
+        assert out[0] == 0.0 && out[1] == 0.0 && out[12] == 0.0 && out[13] == 0.0
+    }
+    for v in [-1.0f64, -0.16, 0.16, 1.0] {
+        let raw = hud_raw()
+        for i in 0..4 {
+            raw[i] = v
+        }
+        let out = hud_read(raw)
+        assert out[0] == v
+        // Pushing a stick up reads negative: up is forward.
+        assert out[1] == -v
+        assert hud_near(out[12], -v * 0.045)
+        assert hud_near(out[13], -v * 0.03)
+    }
+}
+
+test "hud: aiming from mouse or left trigger slows the view" {
+    let sources: Vec<(u64, f64)> = [(8, 1.0), (4, 64.0)]
+    for source in sources {
+        let raw = hud_raw()
+        raw[2] = 1.0
+        raw[source.0] = source.1
+        let out = hud_read(raw)
+        assert out[11] == 1.0 && out[14] == 1.0
+        assert hud_near(out[12], -0.045 * 0.4)
+    }
+}
+
+test "hud: fire from the button held, a click since the last tick, Enter or the trigger" {
+    for i in 6..8 {
+        let raw = hud_raw()
+        raw[i] = 1.0
+        assert hud_read(raw)[4] == 1.0
+    }
+}
+
+test "hud: paused or out of play sends only the view, and keeps the zoom it had" {
+    let raw = hud_raw()
+    raw[12] = 0.0
+    raw[13] = 1.0
+    raw[0] = 1.0
+    raw[2] = 1.0
+    raw[4] = 131071.0
+    raw[5] = 32767.0
+    raw[6] = 1.0
+    raw[9] = 1.25
+    raw[10] = -0.5
+    raw[11] = 0.2
+    let out = hud_read(raw)
+    for i in 0..12 {
+        assert out[i] == (if i == 2 { 1.25 } else if i == 3 { -0.5 } else { 0.0 })
+    }
+    assert out[14] == 1.0
+    assert hud_near(out[15], 0.2 * 0.86)
+}
+
+test "hud: recoil kicks the aim but not the stored view, and dies away" {
+    let raw = hud_raw()
+    raw[11] = 0.1
+    let out = hud_read(raw)
+    assert out[3] == 0.1 && out[13] == 0.0
+    for _ in 0..60 {
+        raw[11] = hud_read(raw)[15]
+    }
+    assert raw[11] < 0.0001
+}
+
+test "hud: pitch stops at 1.4 from the keys, the stick and the mouse" {
+    for key in [64.0f64, 128.0] {
+        let raw = hud_raw()
+        raw[5] = key
+        for _ in 0..200 {
+            raw[10] = hud_read(raw)[13]
+        }
+        assert raw[10] == (if key == 64.0 { 1.4 } else { -1.4 })
+    }
+    let raw = hud_raw()
+    raw[3] = -1.0
+    raw[10] = 1.39
+    assert hud_read(raw)[13] == 1.4
+    let io: Vec<f64> = Vec.filled(2, 0.0)
+    hud_look(mut io, 0.0, -100000.0, 0)
+    assert io[1] == 1.4
+    hud_look(mut io, 0.0, 100000.0, 0)
+    assert io[1] == -1.4
+}
+
+test "hud: mouse look, slower when aiming, yaw unlimited" {
+    let io: Vec<f64> = Vec.filled(2, 0.0)
+    hud_look(mut io, 100.0, 50.0, 0)
+    assert hud_near(io[0], -0.22) && hud_near(io[1], -0.11)
+    hud_look(mut io, -100.0, -50.0, 1)
+    assert hud_near(io[0], -0.13) && hud_near(io[1], -0.065)
+    hud_look(mut io, 100000.0, 0.0, 0)
+    assert io[0] < -200.0
+}
+
+test "hud: any raw input gives inputs the simulation accepts" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "live and moving")
+    reach.expect(.Sometimes, "not live")
+    reach.expect(.Sometimes, "pitch at the limit")
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let raw: Vec<f64> = Vec.filled(14, 0.0)
+        for i in 0..4 {
+            raw[i] = t.uint_span(0, 200).to_f64() / 100.0 - 1.0
+        }
+        raw[4] = t.pick(131072).to_f64()
+        raw[5] = t.pick(32768).to_f64()
+        for i in 6..9 {
+            raw[i] = t.pick(2).to_f64()
+        }
+        raw[10] = t.uint_span(0, 280).to_f64() / 100.0 - 1.4
+        raw[11] = t.pick(100).to_f64() / 500.0
+        raw[12] = t.pick(2).to_f64()
+        raw[13] = t.pick(2).to_f64()
+        let out: Vec<f64> = Vec.filled(16, 99.0)
+        read_input(raw, mut out)
+        let ok: bool = out[13] >= -1.4 && out[13] <= 1.4 && out[15] <= raw[11]
+        // Buttons are 0 or 1.
+        for i in 4..12 {
+            ok = ok && (out[i] == 0.0 || out[i] == 1.0)
+        }
+        // Stick and keys together reach 2; the simulation scales the step back down.
+        ok = ok && std.f64.abs(out[0]) <= 2.0 && std.f64.abs(out[1]) <= 2.0
+        if raw[12] == 0.0 {
+            ok = ok && out[0] == 0.0 && out[1] == 0.0 && out[13] == raw[10]
+            for i in 4..12 {
+                ok = ok && out[i] == 0.0
+            }
+        }
+        let _ = reach.sometimes("live and moving", raw[12] == 1.0 && out[0] != 0.0)
+        let _ = reach.sometimes("not live", raw[12] == 0.0)
+        let _ = reach.sometimes("pitch at the limit", std.f64.abs(out[13]) == 1.4)
+        ok
+    }
+    reach.assert_all()
+}
+
+// The per-tick and per-event paths must stay off the heap.
+@budget(max_heap_allocs: 0)
+fn hud_input_without_heap(raw: [f64], mut out: [f64], mut io: [f64]) {
+    read_input(raw, mut out)
+    look(mut io, 3.0, -2.0, 1)
+    pad_menu(1, 0, 0, 0, 3, -1, 1, mut out)
+    let _ = menu_shown(5, 1)
+    let _ = next_choice(0, 3)
+    let _ = auto_quality(mut io, 0.016, 1, 0)
+}
+
+test "hud: input, look, pad menu and frame rate run without allocating" {
+    let raw = hud_raw()
+    raw[5] = 32767.0
+    let out: Vec<f64> = Vec.filled(16, 0.0)
+    let io: Vec<f64> = Vec.filled(2, 0.0)
+    hud_input_without_heap(raw, mut out, mut io)
+    // The last call was the pad menu: A picked the main button.
+    assert out[2] == 1.0
+}

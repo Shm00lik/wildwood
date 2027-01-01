@@ -1,0 +1,535 @@
+namespace shooter
+
+// What the HUD shows during a match: score line, banner, feed, streaks, damage, scoreboard, minimap.
+
+struct HudRig { s: Vec<f32>, mem: Vec<f64>, args: Vec<f64>, out: Vec<f64>, text: Vec<u8> }
+
+// Everyone alive with full health, soldier 0 is you, playing with the mouse captured.
+fn HudRig.new(mode: u32, size: u32) -> HudRig {
+    let s: Vec<f32> = Vec.filled(T0 + SIDE * SIDE, 0.0)
+    s[0] = 2000.0
+    s[2] = 14400.0
+    s[15] = mode.to_f32()
+    s[19] = size.to_f32()
+    s[22] = -1.0
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        s[u + 5] = 100.0
+        s[u + 6] = if mode >= 2 { i.to_f32() } else { (i / 6).to_f32() }
+        s[u + 13] = -1000.0
+    }
+    let args: Vec<f64> = Vec.filled(6, 0.0)
+    args[1] = 10.0
+    args[3] = 60.0
+    HudRig { s, mem: Vec.filled(31, 0.0), args, out: Vec.filled(64, 0.0), text: Vec.filled(4096, 0) }
+}
+
+// Text parts: 0 score line, 1 banner, 2 health, 3 ammo, 4 kill feed, 5 scoreboard.
+fn HudRig.frame(mut r: HudRig) -> Vec<str> fails { std.Malformed } {
+    let n: u32 = draw_frame(r.s, r.args, mut r.mem, mut r.out, mut r.text)
+    let all: str = std.text.from_utf8_slice(r.text[0..n.to_u64()])?
+    [part.clone() for part in all.split("\u{1f}")]
+}
+
+fn HudRig.part(mut r: HudRig, i: u64) -> str fails { std.Malformed } {
+    let parts = r.frame()?
+    parts[i].clone()
+}
+
+// What damage() writes when `by` kills `who` this tick.
+fn HudRig.kill(mut r: HudRig, by: u64, who: u64) {
+    let a: u64 = U0 + by * US
+    let b: u64 = U0 + who * US
+    r.s[b + 5] = 0.0
+    r.s[b + 12] = 300.0
+    r.s[b + 21] += 1.0
+    r.s[b + 25] = r.s[a]
+    r.s[b + 26] = r.s[a + 2]
+    r.s[b + 31] = r.s[0]
+    r.s[a + 30] = -r.s[0]
+    r.s[a + 20] += 1.0
+}
+
+fn HudRig.set(mut r: HudRig, i: u64, field: u64, value: f32) {
+    r.s[U0 + i * US + field] = value
+}
+
+test "hud: score line in every mode" {
+    let team = HudRig.new(0, 6)
+    team.s[3] = 7.0
+    team.s[4] = 12.0
+    assert team.part(0)? == "BLUE 7   3:27   RED 12   \u{b7}   60 fps"
+    let zone = HudRig.new(1, 6)
+    assert zone.part(0)? == "BLUE 0   3:27   RED 0   \u{b7}   60 fps"
+    let royale = HudRig.new(2, 6)
+    royale.s[21] = 9.0
+    royale.set(0, 20, 2.0)
+    assert royale.part(0)? == "9 LEFT   \u{b7}   KILLS 2   \u{b7}   60 fps"
+    let solo = HudRig.new(3, 6)
+    solo.set(0, 20, 2.0)
+    solo.set(4, 20, 5.0)
+    assert solo.part(0)? == "KILLS 2   3:27   LEADER PLAYER 5 5   \u{b7}   60 fps"
+    solo.set(0, 20, 6.0)
+    assert solo.part(0)? == "KILLS 6   3:27   LEADER YOU 6   \u{b7}   60 fps"
+}
+
+test "hud: clock padding, endless, time up, storm and frame rate rounding" {
+    let r = HudRig.new(0, 6)
+    r.s[2] = r.s[0] + 61.0 * 60.0
+    assert r.part(0)?.contains("   1:01   ")
+    r.s[2] = r.s[0] + 1.0
+    assert r.part(0)?.contains("   0:01   ")
+    r.s[2] = r.s[0] - 500.0
+    assert r.part(0)?.contains("   0:00   ")
+    r.s[2] = 0.0
+    r.s[11] = 0.31
+    r.args[3] = 59.5
+    assert r.part(0)? == "BLUE 0   ENDLESS   RED 0   \u{b7}   60 fps   \u{b7}   STORM"
+    r.s[11] = 0.3
+    assert !r.part(0)?.contains("STORM")
+    // On the title screen there is no score.
+    r.args[1] = 0.0
+    assert r.part(0)? == ""
+}
+
+test "hud: end of match banner names the winner" {
+    for mode in 0..2u32 {
+        let r = HudRig.new(mode, 6)
+        r.s[6] = 1.0
+        assert r.part(1)? == "DRAW"
+        r.s[3] = 3.0
+        assert r.part(1)? == "BLUE WINS"
+        r.s[4] = 4.0
+        assert r.part(1)? == "RED WINS"
+    }
+    let royale = HudRig.new(2, 6)
+    royale.s[6] = 1.0
+    assert royale.part(1)? == "DRAW"
+    royale.s[22] = 0.0
+    assert royale.part(1)? == "YOU WIN"
+    royale.s[22] = 7.0
+    assert royale.part(1)? == "PLAYER 8 WINS"
+    let solo = HudRig.new(3, 6)
+    solo.s[6] = 1.0
+    solo.set(0, 20, 9.0)
+    assert solo.part(1)? == "YOU WIN"
+    // Watching bots, soldier 0 is just another player.
+    solo.args[1] = 3.0
+    assert solo.part(1)? == "PLAYER 1 WINS"
+}
+
+test "hud: a tie on kills is won by fewer deaths, as the scoreboard shows it" {
+    let r = HudRig.new(3, 6)
+    r.set(0, 20, 5.0)
+    r.set(0, 21, 4.0)
+    r.set(2, 20, 5.0)
+    r.set(2, 21, 1.0)
+    r.s[6] = 1.0
+    let parts = r.frame()?
+    assert parts[0].contains("LEADER PLAYER 3 5")
+    assert parts[1] == "PLAYER 3 WINS"
+    assert parts[5].starts_with("Soldier\tKills\tDeaths\nPlayer 3\t5\t1\nYou\t5\t4")
+}
+
+test "hud: banner while waiting to come back, aiming and the royale countdown" {
+    let r = HudRig.new(0, 6)
+    assert r.part(1)? == ""
+    r.set(0, 5, 0.0)
+    r.set(0, 12, 121.0)
+    assert r.part(1)? == "BACK IN 3"
+    r.set(0, 12, 120.0)
+    assert r.part(1)? == "BACK IN 2"
+    r.set(0, 12, -5.0)
+    assert r.part(1)? == "BACK IN 0"
+    let royale = HudRig.new(2, 6)
+    royale.s[0] = 60.0
+    assert royale.part(1)? == "CIRCLE CLOSES IN 19"
+    royale.s[0] = 1200.0
+    assert royale.part(1)? == ""
+    royale.set(0, 5, 0.0)
+    assert royale.part(1)? == "YOU ARE OUT"
+}
+
+test "hud: click to aim only without a captured mouse, a pad or a pause" {
+    let r = HudRig.new(0, 6)
+    r.args[1] = 2.0
+    assert r.part(1)? == "CLICK TO AIM"
+    for flags in [2.0f64 + 1.0, 2.0 + 4.0, 2.0 + 8.0, 2.0 + 16.0, 0.0] {
+        r.args[1] = flags
+        assert r.part(1)? == ""
+    }
+}
+
+test "hud: kill feed words, order, length and age" {
+    let r = HudRig.new(0, 6)
+    let _ = r.frame()?
+    r.kill(0, 6)
+    assert r.part(4)? == "You  \u{25b8}  Player 7"
+    r.args[5] = 1000.0
+    r.s[0] += 100.0
+    r.kill(7, 1)
+    assert r.part(4)? == "You  \u{25b8}  Player 7\nPlayer 8  \u{25b8}  Player 2"
+    // A death nobody caused.
+    r.args[5] = 2000.0
+    r.s[0] += 100.0
+    r.set(2, 21, 1.0)
+    assert r.part(4)?.ends_with("\nPlayer 3 went down")
+    // Only the last five are kept.
+    for i in 8..11 {
+        r.s[0] += 1.0
+        r.kill(0, i)
+        let _ = r.frame()?
+    }
+    let lines = r.part(4)?
+    assert lines.split("\n").len() == 5
+    assert lines.starts_with("Player 8  \u{25b8}  Player 2")
+    // Each line lasts five seconds.
+    r.args[5] = 6001.0
+    assert r.part(4)?.starts_with("Player 3 went down")
+    r.args[5] = 60000.0
+    assert r.part(4)? == ""
+}
+
+test "hud: a death long after the last hit is the zone, and empty seats never die" {
+    let r = HudRig.new(2, 2)
+    let _ = r.frame()?
+    r.kill(1, 6)
+    r.s[0] += 91.0
+    assert r.part(4)? == "Player 7 went down"
+    // Seat 2 is empty in a two-a-side match.
+    r.set(2, 21, 1.0)
+    r.args[5] = 60000.0
+    assert r.part(4)? == ""
+}
+
+test "hud: kills in the same tick go to the soldier who made each one" {
+    let r = HudRig.new(0, 6)
+    r.set(0, 0, -20.0)
+    r.set(1, 0, 20.0)
+    let _ = r.frame()?
+    r.kill(0, 6)
+    r.kill(1, 7)
+    assert r.part(4)? == "You  \u{25b8}  Player 7\nPlayer 2  \u{25b8}  Player 8"
+    assert r.part(1)? == "GOT ONE"
+}
+
+test "hud: streaks build to unstoppable, fade after 1.6 s and end when you die" {
+    let r = HudRig.new(0, 6)
+    let _ = r.frame()?
+    let praise: Vec<str> = ["GOT ONE", "DOUBLE", "TRIPLE", "ON A RAMPAGE", "UNSTOPPABLE", "UNSTOPPABLE"]
+    for i in 0..praise.len() {
+        r.s[0] += 1.0
+        r.kill(0, 6 + i)
+        // The frame that sees the kill records it; praise shows from the next.
+        let _ = r.frame()?
+        assert r.part(1)? == praise[i]
+    }
+    assert r.mem[12] == 6.0
+    r.args[5] = 1599.0
+    assert r.part(1)? == "UNSTOPPABLE"
+    r.args[5] = 1600.0
+    assert r.part(1)? == ""
+    r.s[0] += 1.0
+    r.kill(7, 0)
+    let _ = r.frame()?
+    assert r.mem[12] == 0.0
+}
+
+test "hud: a streak does not carry into the next match" {
+    let r = HudRig.new(0, 6)
+    let _ = r.frame()?
+    r.kill(0, 6)
+    let _ = r.frame()?
+    r.s[0] += 1.0
+    r.kill(0, 7)
+    let _ = r.frame()?
+    // The simulation restarts by itself: the counts go back to zero and hud_enter is not called.
+    for i in 0..UNITS {
+        r.set(i, 20, 0.0)
+        r.set(i, 21, 0.0)
+        r.set(i, 30, 0.0)
+        r.set(i, 31, 0.0)
+        r.set(i, 5, 100.0)
+    }
+    r.s[0] = 1.0
+    r.args[5] = 20000.0
+    let _ = r.frame()?
+    r.s[0] = 100.0
+    r.kill(0, 6)
+    let _ = r.frame()?
+    assert r.part(1)? == "GOT ONE"
+}
+
+test "hud: entering a match forgets the feed, streak and old deaths" {
+    let r = HudRig.new(0, 6)
+    r.set(3, 21, 4.0)
+    r.mem[12] = 3.0
+    r.mem[13] = 3.0
+    r.mem[15] = 2.0
+    hud_enter(r.s, mut r.mem)
+    assert r.mem[12] == 0.0 && r.mem[13] == 0.0 && r.mem[15] == 0.0
+    assert r.mem[3] == 4.0
+    assert r.part(4)? == ""
+}
+
+test "hud: kills watched in a demo name everyone and praise nobody" {
+    let r = HudRig.new(0, 6)
+    r.args[1] = 3.0
+    let _ = r.frame()?
+    r.kill(0, 6)
+    assert r.part(4)? == "Player 1  \u{25b8}  Player 7"
+    assert r.part(1)? == ""
+    assert r.mem[12] == 0.0
+}
+
+test "hud: feed stays bounded and well formed through any run of deaths" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "feed full")
+    reach.expect(.Sometimes, "streak of three")
+    reach.expect(.Sometimes, "a line expired")
+    verify.property(seed: 23, trials: 100) { mut t =>
+        let r = HudRig.new(t.pick(4).to_u32(), 6)
+        let _ = r.frame() ?? []
+        let ok: bool = true
+        for _ in 0..t.uint_span(1, 30) {
+            r.s[0] += t.uint_span(1, 100).to_f32()
+            r.args[5] += t.pick(1500).to_f64()
+            // Mostly your kills, so that streaks happen.
+            let by: u64 = if t.pick(2) == 0 { 0 } else { t.pick(12) }
+            let who: u64 = (by + t.uint_span(1, 11)) % 12
+            let before: f64 = r.mem[15]
+            if t.pick(4) != 0 {
+                r.kill(by, who)
+            }
+            let lines = (r.part(4) ?? "unreadable")
+            let shown: u64 = if lines.is_empty() { 0 } else { lines.split("\n").len() }
+            ok = ok && shown == r.mem[15].to_u64() && shown <= 5
+            ok = ok && r.mem[13] <= 5.0 && r.mem[12] >= 0.0
+            let _ = reach.sometimes("feed full", shown == 5)
+            let _ = reach.sometimes("streak of three", r.mem[12] >= 3.0)
+            let _ = reach.sometimes("a line expired", r.mem[15] < before)
+        }
+        ok
+    }
+    reach.assert_all()
+}
+
+test "hud: health, ammo, reload and grenades" {
+    let r = HudRig.new(0, 6)
+    r.set(0, 5, 0.4)
+    r.set(0, 8, 3.0)
+    r.set(0, 9, 11.0)
+    r.set(0, 24, 2.0)
+    let parts = r.frame()?
+    assert parts[2] == "+ 1"
+    assert parts[3] == "RIFLE 3 / 5  \u{b7}  G 2"
+    r.set(0, 7, 1.0)
+    assert r.part(3)? == "PISTOL 11 / 12  \u{b7}  G 2"
+    r.set(0, 11, 5.0)
+    assert r.part(3)? == "RELOADING  \u{b7}  G 2"
+}
+
+test "hud: hit marker, hurt flash, crosshair" {
+    let r = HudRig.new(0, 6)
+    r.set(0, 30, 1990.0)
+    let _ = r.frame()?
+    assert r.out[0] == 1.0 && r.out[1] == 0.0
+    r.set(0, 30, -1990.0)
+    let _ = r.frame()?
+    assert r.out[0] == 1.0 && r.out[1] == 1.0
+    r.set(0, 30, 1986.0)
+    r.set(0, 31, 1980.0)
+    let _ = r.frame()?
+    assert r.out[0] == 0.0
+    assert r.out[2] == 0.5
+    assert r.out[4] == 1.0 - 20.0 / 60.0
+    assert r.out[3] == 1.0
+    r.args[4] = 1.0
+    let _ = r.frame()?
+    assert r.out[3] == 1.0
+    r.set(0, 7, 1.0)
+    let _ = r.frame()?
+    assert r.out[3] == 0.4
+    // Nothing flashes when watching.
+    r.args[1] = 3.0
+    let _ = r.frame()?
+    assert r.out[2] == 0.0 && r.out[4] == 0.0 && r.out[8] == 0.0
+}
+
+test "hud: the damage arrow points at who hit you, turning with your view" {
+    // You look north (-z): attackers north, east, south, west are at 0, right, back, left.
+    let from: Vec<(f32, f32, f64)> = [(0.0, -10.0, 0.0), (10.0, 0.0, 1.5707963267948966), (0.0, 10.0, 3.141592653589793), (-10.0, 0.0, -1.5707963267948966)]
+    for a in from {
+        let r = HudRig.new(0, 6)
+        r.set(0, 25, a.0)
+        r.set(0, 26, a.1)
+        r.set(0, 31, 1999.0)
+        for yaw in [0.0f64, 1.0] {
+            r.args[2] = yaw
+            let _ = r.frame()?
+            // Compare directions, not numbers: the angle may come out a full turn off.
+            let off: f64 = r.out[5] - yaw - a.2
+            assert std.f64.cos(off) > 0.999999
+        }
+    }
+}
+
+test "hud: scoreboard shows at the end or while held, never when paused" {
+    let r = HudRig.new(0, 6)
+    let _ = r.frame()?
+    assert r.out[6] == 0.0 && r.out[7] == -1.0
+    r.args[1] = 10.0 + 32.0
+    assert r.part(5)? != ""
+    assert r.out[6] == 1.0
+    r.args[1] = 10.0 + 32.0 + 4.0
+    assert r.part(5)? == ""
+    r.args[1] = 10.0
+    r.s[6] = 1.0
+    assert r.part(5)? != ""
+    r.args[1] = 0.0
+    assert r.part(5)? == ""
+}
+
+test "hud: scoreboard sorts by kills, then fewest deaths, then seat, and marks you" {
+    let r = HudRig.new(0, 2)
+    r.args[1] = 10.0 + 32.0
+    r.set(0, 20, 1.0)
+    r.set(1, 20, 3.0)
+    r.set(1, 21, 2.0)
+    r.set(6, 20, 3.0)
+    r.set(7, 20, 1.0)
+    assert r.part(5)? == "Soldier\tKills\tDeaths\nPlayer 7 (red)\t3\t0\nPlayer 2 (blue)\t3\t2\nYou (blue)\t1\t0\nPlayer 8 (red)\t1\t0"
+    assert r.out[7] == 3.0
+    r.s[15] = 3.0
+    r.args[1] = 11.0 + 32.0
+    assert r.part(5)? == "Soldier\tKills\tDeaths\nPlayer 7\t3\t0\nPlayer 2\t3\t2\nPlayer 1\t1\t0\nPlayer 8\t1\t0"
+    assert r.out[7] == -1.0
+}
+
+test "hud: any scoreboard lists every seated soldier once in rank order" {
+    verify.property(seed: 31, trials: 200) { mut t =>
+        let size: u32 = t.uint_span(1, 6).to_u32()
+        let r = HudRig.new(3, size)
+        r.args[1] = 10.0 + 32.0
+        for i in 0..UNITS {
+            r.set(i, 20, t.pick(4).to_f32())
+            r.set(i, 21, t.pick(4).to_f32())
+        }
+        let rows = (r.part(5) ?? "unreadable").split("\n").len()
+        let order: Vec<u64> = []
+        for i in 0..UNITS {
+            if i % 6 < size.to_u64() {
+                order.push(i)
+            }
+        }
+        order.sort_by({ (a: u64, b: u64) -> Ordering => if ranks_above(r.s, a, b) { .Less } else if ranks_above(r.s, b, a) { .Greater } else { a.cmp(b) } })
+        let board = (r.part(5) ?? "unreadable").split("\n")
+        let ok: bool = rows == order.len() + 1
+        for row in 0..order.len() {
+            let i: u64 = order[row]
+            let name: str = if i == 0 { "You" } else { "Player ${i + 1}" }
+            ok = ok && board[row + 1].starts_with("$name\t")
+        }
+        // Your row and the leader agree with the board.
+        ok && order[r.out[7].to_u64() - 1] == 0 && order[0] == best_killer(r.s)
+    }
+}
+
+// Marks as (x, y, radius, colour).
+fn HudRig.mark(r: HudRig, i: u64) -> (f64, f64, f64, f64) {
+    (r.out[9 + i * 4], r.out[10 + i * 4], r.out[11 + i * 4], r.out[12 + i * 4])
+}
+
+test "hud: minimap shows friends, but enemies only just after they fire" {
+    let r = HudRig.new(0, 2)
+    r.set(0, 0, 10.0)
+    r.set(1, 0, 12.0)
+    r.set(1, 2, -4.0)
+    r.set(6, 0, 30.0)
+    let _ = r.frame()?
+    assert r.out[8] == 1.0
+    assert r.mark(0) == (3.0, -6.0, 4.0, 2.0)
+    r.set(6, 13, 1911.0)
+    let _ = r.frame()?
+    assert r.out[8] == 2.0
+    assert r.mark(1) == (30.0, 0.0, 4.0, 3.0)
+    r.set(6, 13, 1910.0)
+    let _ = r.frame()?
+    assert r.out[8] == 1.0
+    // The dead disappear.
+    r.set(1, 5, 0.0)
+    let _ = r.frame()?
+    assert r.out[8] == 0.0
+}
+
+test "hud: minimap draws the zone and the royale circle; solo modes have no friends" {
+    for mode in 1..4u32 {
+        let r = HudRig.new(mode, 6)
+        r.s[12] = 4.0
+        r.s[13] = -2.0
+        r.s[20] = 30.0
+        let _ = r.frame()?
+        if mode == 1 {
+            // The zone, and five friends.
+            assert r.out[8] == 6.0
+            assert r.mark(0) == (6.0, -3.0, 8.0, 0.0)
+        } else if mode == 2 {
+            assert r.out[8] == 1.0
+            assert r.mark(0) == (6.0, -3.0, 45.0, 1.0)
+        } else {
+            assert r.out[8] == 0.0
+        }
+    }
+}
+
+test "hud: a full minimap fits the buffer the page gives it" {
+    let r = HudRig.new(1, 6)
+    for i in 0..UNITS {
+        r.set(i, 13, 1999.0)
+    }
+    let _ = r.frame()?
+    assert r.out[8] == 12.0
+}
+
+@budget(max_heap_allocs: 0)
+fn hud_marks_without_heap(s: [f32], mut out: [f64]) -> u64 {
+    map_marks(s, 0, mut out)
+}
+
+test "hud: the minimap is drawn without allocating" {
+    let r = HudRig.new(1, 6)
+    assert hud_marks_without_heap(r.s, mut r.out) == 6
+}
+
+test "hud: auto graphics steps down after four slow seconds, at most to the lowest level" {
+    let io: Vec<f64> = Vec.filled(2, 30.0)
+    let level: u32 = 0
+    let steps: u32 = 0
+    for _ in 0..3000 {
+        if hud_fps(mut io, 1.0 / 30.0, 1, level) == 1 {
+            level += 1
+            steps += 1
+            assert io[0] == 60.0 && io[1] == 0.0
+        }
+    }
+    assert steps == 2 && level == 2
+}
+
+test "hud: auto graphics leaves a fast or unwatched game alone" {
+    let io: Vec<f64> = Vec.filled(2, 60.0)
+    for _ in 0..600 {
+        assert hud_fps(mut io, 1.0 / 60.0, 1, 0) == 0
+    }
+    assert io[1] == 0.0
+    io[0] = 20.0
+    for _ in 0..600 {
+        assert hud_fps(mut io, 0.05, 0, 0) == 0
+    }
+    assert io[1] == 0.0
+    // One long hitch in a fast game is not enough.
+    io[0] = 60.0
+    assert hud_fps(mut io, 10.0, 1, 0) == 0
+    // A zero frame time does not divide by zero.
+    assert hud_fps(mut io, 0.0, 1, 0) == 0
+    assert io[0] < 2000.0
+}

@@ -705,6 +705,7 @@ async function online() {
     };
     talk.onMessage((m, {peerId}) => {
       if (m?.switch && roster.has(peerId)) { move(peerId); screen(); }
+      if (m?.resync && roster.has(peerId)) { tellLobby(); if (running) net.join(peerId, roster.get(peerId)); }
       const theirs = m?.beacon;
       if (!theirs) return;
       if (w.net_outranked(epoch, roster.size, nonce, theirs[0], theirs[1], theirs[2])) location.reload(); // rejoins as a guest: the address has no host flag
@@ -754,6 +755,8 @@ async function online() {
       if (next?.[1] === my) { hostGone = null; return takeOver(); }
       players = players.filter(p => p !== next);
       net.newHost(); hostId = next?.[0] ?? null;
+      // It may already have sent the match while we still listened to the old host: ask again.
+      if (hostId) sendLobby({resync: true}, hostId);
       if (!hostId) { running = playing = false; message = 'The host left the game'; screen(); }
     };
     room.onPeerLeave(({peerId}) => {

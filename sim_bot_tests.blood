@@ -1,0 +1,132 @@
+namespace shooter
+
+// What the computer soldiers notice and do.
+
+// Red bot `i` at (0, -d) facing +z, where a blue human stands at the origin-ish (0, 0).
+fn sim_watch(i: u64, d: f32) -> SimArena {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 0.0, true)
+    a.place(i, 0.0, -d, false)
+    a.put(i, 3, PI)
+    a
+}
+
+// Ticks until the bot has fired, or `max`.
+fn sim_first_shot(mut a: SimArena, i: u64, max: u64) -> u64 {
+    for t in 1..=max {
+        a.ticks(1)
+        if a.at(i, 13) > 0.0 {
+            return t
+        }
+    }
+    max
+}
+
+test "a bot sees an enemy ahead and shoots after a reaction time that depends on skill" {
+    let dull: SimArena = sim_watch(6, 20.0)
+    let sharp: SimArena = sim_watch(11, 20.0)
+    let a: u64 = sim_first_shot(mut dull, 6, 200)
+    let b: u64 = sim_first_shot(mut sharp, 11, 200)
+    assert a == 47 && b == 21
+    // Rifle at range, plus the bot's extra 16 ticks of cooldown.
+    assert dull.at(6, 7) == 0.0 && dull.at(6, 10) == 71.0
+}
+
+test "bot hits do 55 percent of the damage" {
+    let a: SimArena = sim_watch(6, 20.0)
+    a.put(6, 4, std.f32.atan2(1.0 - 1.62, 20.0))
+    shoot(mut a.s, 6, 0.0, false)
+    assert sim_close(a.at(0, 5), 100.0 - 62.0 * 0.55)
+}
+
+test "a bot pulls the pistol out up close" {
+    let a: SimArena = sim_watch(6, 8.0)
+    a.ticks(2)
+    assert a.at(6, 7) == 1.0
+}
+
+test "a bot does not see behind cover, behind itself or into a bush" {
+    let rock: SimArena = sim_watch(11, 20.0)
+    rock.prop(0.0, -10.0, 2.0, 5.0, 3.0)
+    rock.ticks(30)
+    assert rock.at(11, 13) <= 0.0 && rock.at(11, 22) == 0.0
+    let back: SimArena = sim_watch(11, 20.0)
+    back.put(11, 3, 0.0)
+    back.ticks(1)
+    assert back.at(11, 22) == 0.0
+    let bush: SimArena = sim_watch(11, 10.0)
+    bush.prop(0.0, 0.0, 1.1, 1.3, 4.0)
+    bush.hold(0, SIM_IN_CROUCH, 1.0)
+    bush.ticks(1)
+    // The crouch applies after soldier 0's turn, which comes first.
+    assert bush.at(11, 22) == 0.0
+    bush.hold(0, SIM_IN_CROUCH, 0.0)
+    bush.ticks(1)
+    assert bush.at(11, 22) == 1.0
+}
+
+test "a bot turns no faster than 4 degrees a tick" {
+    let a: SimArena = sim_watch(6, 20.0)
+    a.put(6, 3, PI - 1.0)
+    let before: f32 = a.at(6, 3)
+    a.ticks(1)
+    assert sim_close(a.at(6, 3) - before, 0.07)
+}
+
+test "a bot reloads its rifle between fights when low" {
+    let a: SimArena = sim_arena(0)
+    a.place(6, 0.0, 0.0, false)
+    a.put(6, 8, 2.0)
+    a.ticks(142)
+    assert a.at(6, 8) == 5.0
+}
+
+test "zone bots walk to the zone and take it" {
+    let a: SimArena = sim_arena(1)
+    // Places 2..5 of a squad hold the zone.
+    a.place(4, 20.0, 10.0, false)
+    a.ticks(900)
+    assert len(a.at(4, 0), a.at(4, 2) - 30.0) < 5.0
+    assert a.s[14] == 1.0 && a.s[3] > 0.0
+}
+
+test "a royale bot outside the circle runs back in" {
+    let a: SimArena = sim_arena(2)
+    a.place(0, 0.0, 0.0, false)
+    a.place(1, 40.0, 40.0, false)
+    a.s[12] = 0.0
+    a.s[13] = 0.0
+    a.s[0] = 4000.0
+    let before: f32 = len(a.at(1, 0), a.at(1, 2))
+    a.ticks(200)
+    assert len(a.at(1, 0), a.at(1, 2)) < before - 8.0
+}
+
+test "royale bots leave each other alone at range early on, but not a person later" {
+    let bots: SimArena = sim_arena(2)
+    bots.place(0, 0.0, 0.0, false)
+    bots.place(1, 0.0, -20.0, false)
+    bots.put(1, 3, PI)
+    bots.ticks(1)
+    assert bots.at(1, 22) == 0.0
+    let person: SimArena = sim_arena(2)
+    person.place(0, 0.0, 0.0, true)
+    person.place(1, 0.0, -20.0, false)
+    person.put(1, 3, PI)
+    person.ticks(1)
+    assert person.at(1, 22) == 0.0
+    person.s[0] = 1000.0
+    person.ticks(1)
+    assert person.at(1, 22) == 1.0
+}
+
+test "a bot never hurts its own side" {
+    let a: SimArena = sim_arena(0)
+    for i in 0..6 {
+        a.place(i, i.to_f32() * 2.0, 0.0, false)
+    }
+    a.ticks(1200)
+    for i in 0..6 {
+        assert a.at(i, 5) == 100.0
+    }
+}

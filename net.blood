@@ -6,6 +6,11 @@ namespace shooter
 // Messages: input [1, seq, 12 inputs]; tick [2, tick, humans, count, count x (slot, ack, 12 inputs)];
 // snapshot [3, tick, your slot, humans, state].
 
+// Message kinds, the first float of every message.
+const INPUT: f32 = 1.0
+const TICK: f32 = 2.0
+const SNAPSHOT: f32 = 3.0
+
 const W: u64 = 12
 const SLOTS: u64 = 12
 const HELD: u64 = 144
@@ -82,7 +87,7 @@ pub fn net_host_join(mut h: [f32], s: [f32], slot: u32, mut out: [f32]) -> u32 {
     for k in 0..W {
         h[H_IN + slot.to_u64() * W + k] = 0.0
     }
-    out[0] = 3.0
+    out[0] = SNAPSHOT
     out[1] = h[1]
     out[2] = slot.to_f32()
     out[3] = humans_mask(h).to_f32()
@@ -100,11 +105,12 @@ pub fn net_host_leave(mut h: [f32], slot: u32) {
 @export("net_host_receive")
 pub fn net_host_receive(mut h: [f32], slot: u32, m: [f32]) {
     // Data from another machine: anything malformed or non-finite would poison the simulation.
-    if slot.to_u64() >= SLOTS || m.len() != INPUT_LEN || m[0] != 1.0 {
+    if slot.to_u64() >= SLOTS || m.len() != INPUT_LEN || m[0] != INPUT {
         return
     }
     for i in 0..m.len() {
-        if !std.f32.is_finite(m[i]) {
+        // Bounded too: an input near the float limit overflows in the movement code and turns into NaN.
+        if !std.f32.is_finite(m[i]) || std.f32.abs(m[i]) > EXACT {
             return
         }
     }
@@ -169,7 +175,7 @@ pub fn net_host_step(mut h: [f32], mut s: [f32], own: [f32], mut out: [f32]) -> 
     let humans: u32 = humans_mask(h)
     advance(mut s, h[H_IN..H_PEERS], humans)
     h[1] += 1.0
-    out[0] = 2.0
+    out[0] = TICK
     out[1] = h[1]
     out[2] = humans.to_f32()
     let count: u64 = 0
@@ -214,7 +220,7 @@ pub fn net_guest_receive(mut g: [f32], mut s: [f32], m: [f32]) {
         return
     }
     let held: u64 = G_STATE + s.len()
-    if m[0] == 3.0 {
+    if m[0] == SNAPSHOT {
         if m.len() != 4 + s.len() || !small(m[2], SLOTS) {
             return
         }
@@ -229,7 +235,7 @@ pub fn net_guest_receive(mut g: [f32], mut s: [f32], m: [f32]) {
         for i in 0..HELD {
             g[held + i] = 0.0
         }
-    } else if m[0] == 2.0 {
+    } else if m[0] == TICK {
         if !small(m[3], SLOTS + 1) || m.len() != 4 + m[3].to_u64() * INPUT_LEN {
             return
         }
@@ -250,7 +256,7 @@ pub fn net_guest_receive(mut g: [f32], mut s: [f32], m: [f32]) {
 pub fn net_guest_step(mut g: [f32], mut s: [f32], own: [f32], mut out: [f32]) {
     g[3] += 1.0
     let seq: u64 = g[3].to_u64()
-    out[0] = 1.0
+    out[0] = INPUT
     out[1] = g[3]
     for k in 0..W {
         out[2 + k] = own[k]
@@ -275,10 +281,10 @@ pub fn net_guest_step(mut g: [f32], mut s: [f32], own: [f32], mut out: [f32]) {
     loop {
         let next: f32 = g[2] + 1.0
         let at: u64 = ring + next.to_u64() % RING * TICK_LEN
-        if g[at] != 2.0 || g[at + 1] != next {
+        // Used ticks stay in the ring: a snapshot that arrives late winds back and needs them again.
+        if g[at] != TICK || g[at + 1] != next {
             break
         }
-        g[at] = 0.0
         g[2] = next
         g[5] = g[at + 2]
         for i in 0..g[at + 3].to_u64() {
@@ -311,7 +317,7 @@ pub fn net_guest_step(mut g: [f32], mut s: [f32], own: [f32], mut out: [f32]) {
 
 /// The next free seat, filling the teams evenly; 12 when full. `side`: 0 blue, 1 red, 2 either.
 @export("net_free")
-pub fn net_free(s: [f32], taken: [u8], running: bool, side: u32) -> u32 {
+pub fn net_free(s: [f32], taken: [u8], running: bool, side: u32) -> u32 ensures { r => r <= 12 } {
     let size: u32 = if running { s[19].to_u32() } else { 6 }
     for i in 0..SLOTS.to_u32() {
         let seat: u32 = i / 2 + i % 2 * 6
@@ -381,7 +387,7 @@ pub fn net_roster_text(slots: [u8], mine: u32, mode: u32, mut out: [u8]) -> u32 
 
 /// Who takes over when the host leaves: the index of the lowest seat (seats.len() if nobody is left).
 @export("net_heir")
-pub fn net_heir(seats: [u8]) -> u32 {
+pub fn net_heir(seats: [u8]) -> u32 ensures { r => r.to_u64() <= seats.len() } {
     let best: u64 = seats.len()
     for i in 0..seats.len() {
         if best == seats.len() || seats[i] < seats[best] {

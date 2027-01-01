@@ -1,1 +1,1 @@
-Package { name: "shooter", ffi: Ffi { symbols: ["init", "step", "net_*", "hud_*", "world_*", "anim_*", "js_*"], common: Link { ld_flags: ["--allow-undefined"] } } }
+Package { name: "shooter", ffi: Ffi { symbols: ["init", "step", "net_*", "hud_*", "world_*", "anim_*", "js_*"], common: Link { ld_flags: ["--allow-undefined"] } }, test_deps: [Dep { name: "verify", source: .Blood }] }

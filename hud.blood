@@ -1,6 +1,7 @@
 namespace shooter
 
 // Player input, menus and HUD decisions. JavaScript reads devices and writes the DOM; what they mean is here.
+// Each export only forwards: Blood lets a test body call an export but not a helper or closure.
 // f64 buffers keep the numbers exactly as JavaScript would compute them.
 
 fn bit(mask: u32, i: u32) -> bool {
@@ -25,6 +26,10 @@ fn pitch_limit(v: f64) -> f64 {
 /// out: 0-11 inputs, 12 yaw, 13 pitch, 14 zoomed, 15 recoil after this tick
 @export("hud_input")
 pub fn hud_input(raw: [f64], mut out: [f64]) {
+    read_input(raw, mut out)
+}
+
+fn read_input(raw: [f64], mut out: [f64]) {
     for i in 0..12 {
         out[i] = 0.0
     }
@@ -63,6 +68,10 @@ pub fn hud_input(raw: [f64], mut out: [f64]) {
 /// Mouse look. io: 0 yaw, 1 pitch.
 @export("hud_look")
 pub fn hud_look(mut io: [f64], mx: f64, my: f64, aiming: u32) {
+    look(mut io, mx, my, aiming)
+}
+
+fn look(mut io: [f64], mx: f64, my: f64, aiming: u32) {
     let k: f64 = if aiming == 1 { 0.0009 } else { 0.0022 }
     io[0] -= mx * k
     io[1] = pitch_limit(io[1] - my * k)
@@ -73,6 +82,10 @@ pub fn hud_look(mut io: [f64], mx: f64, my: f64, aiming: u32) {
 /// out: 0 toggle pause, 1 item to focus, 2 item to click (-1 for none).
 @export("hud_pad")
 pub fn hud_pad(down: u32, was: u32, playing: u32, paused: u32, count: u32, at: i32, main: i32, mut out: [f64]) {
+    pad_menu(down, was, playing, paused, count, at, main, mut out)
+}
+
+fn pad_menu(down: u32, was: u32, playing: u32, paused: u32, count: u32, at: i32, main: i32, mut out: [f64]) {
     out[0] = 0.0
     out[1] = -1.0
     out[2] = -1.0
@@ -96,6 +109,10 @@ pub fn hud_pad(down: u32, was: u32, playing: u32, paused: u32, count: u32, at: i
 /// Which parts of the menu show: 1 menu, 2 paused buttons, 4 home, 8 lobby, 16 rules, 32 start, 64 switch team.
 @export("hud_menu_shown")
 pub fn hud_menu_shown(flags: u32, mode: u32) -> u32 {
+    menu_shown(flags, mode)
+}
+
+fn menu_shown(flags: u32, mode: u32) -> u32 {
     let playing: bool = bit(flags, 0)
     let paused: bool = bit(flags, 1)
     let code: bool = bit(flags, 2)
@@ -136,6 +153,10 @@ fn put(b: std.bytes.Bytes, mut text: [u8]) -> u32 {
 /// Labels of the mode, size and time buttons and the status line, separated by byte 31.
 @export("hud_menu_text")
 pub fn hud_menu_text(flags: u32, mode: u32, size: u32, time: u32, mut text: [u8]) -> u32 {
+    menu_text(flags, mode, size, time, mut text)
+}
+
+fn menu_text(flags: u32, mode: u32, size: u32, time: u32, mut text: [u8]) -> u32 {
     let b = std.bytes.Bytes.new()
     b.push_str("Mode: ")
     b.push_str(if mode == 0 { "Team Deathmatch" } else if mode == 1 { "Moving Zone" } else if mode == 2 { "Battle Royale" } else { "Free For All" })
@@ -175,6 +196,10 @@ pub fn hud_menu_text(flags: u32, mode: u32, size: u32, time: u32, mut text: [u8]
 /// The next choice of a rules button: 0 mode (0..3), 1 team size (2..6), 2 minutes (4, 8, 12, endless).
 @export("hud_next")
 pub fn hud_next(which: u32, value: u32) -> u32 {
+    next_choice(which, value)
+}
+
+fn next_choice(which: u32, value: u32) -> u32 {
     if which == 0 {
         (value + 1) % 4
     } else if which == 1 {
@@ -189,6 +214,10 @@ pub fn hud_next(which: u32, value: u32) -> u32 {
 // shortcut: only steps down; a reload or the menu button brings the quality back.
 @export("hud_fps")
 pub fn hud_fps(mut io: [f64], dt: f64, watching: u32, level: u32) -> u32 {
+    auto_quality(mut io, dt, watching, level)
+}
+
+fn auto_quality(mut io: [f64], dt: f64, watching: u32, level: u32) -> u32 {
     io[0] += (1.0 / std.f64.max(dt, 0.001) - io[0]) * 0.02
     io[1] = if watching == 1 && io[0] < 45.0 { io[1] + dt } else { 0.0 }
     if io[1] > 4.0 && level < 2 {
@@ -207,6 +236,10 @@ const FEED_MAX: u64 = 5
 /// Forget the last match's kill feed and streak.
 @export("hud_enter")
 pub fn hud_enter(s: [f32], mut mem: [f64]) {
+    enter_match(s, mut mem)
+}
+
+fn enter_match(s: [f32], mut mem: [f64]) {
     for i in 0..UNITS {
         mem[i] = s[U0 + i * US + 21].to_f64()
     }
@@ -245,6 +278,26 @@ fn push_who(mut b: std.bytes.Bytes, i: u64, my: u64, demo: bool) {
     }
 }
 
+// Whoever marked a kill on the tick `i` was last hit. Two can do so on one tick: the one standing
+// nearest to where the hit came from made this one. UNITS if nobody did.
+fn killer_of(s: [f32], i: u64) -> u64 ensures { r => r <= UNITS } {
+    let u: u64 = U0 + i * US
+    let by: u64 = UNITS
+    let near: f32 = 0.0
+    for k in 0..UNITS {
+        let v: u64 = U0 + k * US
+        if k != i && s[v + 30] == -s[u + 31] {
+            let dx: f32 = s[v] - s[u + 25]
+            let dz: f32 = s[v + 2] - s[u + 26]
+            if by == UNITS || dx * dx + dz * dz < near {
+                by = k
+                near = dx * dx + dz * dz
+            }
+        }
+    }
+    by
+}
+
 // Kill feed and streaks are read from the match state: a death count that went up is a kill.
 priv fn track_kills(s: [f32], mut mem: [f64], my: u64, demo: bool, playing: bool, now: f64) {
     let t: f64 = s[0].to_f64()
@@ -254,15 +307,14 @@ priv fn track_kills(s: [f32], mut mem: [f64], my: u64, demo: bool, playing: bool
         let deaths: f64 = s[u + 21].to_f64()
         let was: f64 = mem[i]
         mem[i] = deaths
+        // Counts go back to zero when the simulation restarts the match by itself.
+        if deaths < was {
+            mem[12] = 0.0
+        }
         if !playing || deaths <= was || i % 6 >= size {
             continue
         }
-        let by: u64 = UNITS
-        for k in 0..UNITS {
-            if k != i && s[U0 + k * US + 30] == -s[u + 31] {
-                by = k
-            }
-        }
+        let by: u64 = killer_of(s, i)
         // The zone got them.
         if t - s[u + 31].to_f64() > 90.0 {
             by = UNITS
@@ -291,11 +343,12 @@ priv fn track_kills(s: [f32], mut mem: [f64], my: u64, demo: bool, playing: bool
     }
 }
 
-fn best_killer(s: [f32]) -> u64 {
+// Top of the scoreboard, so the banner and the board cannot disagree.
+fn best_killer(s: [f32]) -> u64 ensures { r => r < UNITS } {
     let size: u64 = s[19].to_u64()
     let best: u64 = 0
     for i in 1..UNITS {
-        if i % 6 < size && s[U0 + i * US + 20] > s[U0 + best * US + 20] {
+        if i % 6 < size && ranks_above(s, i, best) {
             best = i
         }
     }
@@ -430,7 +483,7 @@ fn push_board(mut b: std.bytes.Bytes, s: [f32], my: u64, demo: bool) -> f64 {
 
 // Minimap marks, in pixels from the centre before turning with your view: x, y, radius, colour
 // (0 zone, 1 safe circle outline, 2 friend, 3 enemy). Returns how many.
-fn map_marks(s: [f32], my: u64, mut out: [f64]) -> u64 {
+fn map_marks(s: [f32], my: u64, mut out: [f64]) -> u64 ensures { n => n <= UNITS } {
     let me: u64 = U0 + my * US
     let mx: f64 = s[me].to_f64()
     let mz: f64 = s[me + 2].to_f64()
@@ -473,6 +526,10 @@ fn map_marks(s: [f32], my: u64, mut out: [f64]) -> u64 {
 /// text: score line, banner, health, ammo, kill feed, scoreboard, separated by byte 31; returns its length.
 @export("hud_frame")
 pub fn hud_frame(s: [f32], args: [f64], mut mem: [f64], mut out: [f64], mut text: [u8]) -> u32 {
+    draw_frame(s, args, mut mem, mut out, mut text)
+}
+
+fn draw_frame(s: [f32], args: [f64], mut mem: [f64], mut out: [f64], mut text: [u8]) -> u32 {
     let my: u64 = args[0].to_u64()
     let flags: u32 = args[1].to_u32()
     let now: f64 = args[5]

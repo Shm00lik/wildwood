@@ -1,0 +1,709 @@
+namespace shooter
+
+// ---- Helpers
+
+// 12 inputs drawn from the tape: movement, a look direction and the odd button.
+fn net_draw_own(mut own: [f32], mut t: std.Tape) {
+    own[0] = t.pick(3).to_f32() - 1.0
+    own[1] = t.pick(3).to_f32() - 1.0
+    own[2] = t.pick(628).to_f32() / 100.0
+    own[3] = t.pick(21).to_f32() / 10.0 - 1.0
+    for i in 4..12 {
+        own[i] = if t.pick(8) == 0 { 1.0 } else { 0.0 }
+    }
+}
+
+// Anything a broken or hostile peer might put in a float.
+fn net_draw_junk(mut t: std.Tape) -> f32 {
+    match (t.pick(10)) {
+        0 => std.f32.NAN,
+        1 => std.f32.INFINITY,
+        2 => -std.f32.INFINITY,
+        3 => 340000000000000000000000000000000000000.0,
+        4 => -340000000000000000000000000000000000000.0,
+        5 => -1.0,
+        6 => 0.5,
+        7 => t.pick(200).to_f32(),
+        8 => 1.0,
+        _ => 0.0,
+    }
+}
+
+fn net_seats(mask: u32) -> Vec<u8> {
+    let seats: Vec<u8> = []
+    for i in 0..12u32 {
+        if (mask >> i) & 1 == 1 {
+            seats.push(i.to_u8())
+        }
+    }
+    seats
+}
+
+// The room knows nothing of the match but its size.
+fn net_sized(size: u32) -> Vec<f32> {
+    let s = buffer(20)
+    s[19] = size.to_f32()
+    s
+}
+
+@overflow(wrap)
+fn net_mix(mut sum: Vec<u64>, m: [f32]) {
+    for i in 0..m.len() {
+        sum[0] = sum[0] * 1099511628211 + std.f32.to_bits(m[i]).to_u64()
+    }
+}
+
+// ---- Golden: the host's messages for a fixed script of joins, leaves, seat moves and uneven inputs.
+
+test "net golden: the host protocol is unchanged" {
+    let s = world(3, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    let sum: Vec<u64> = [0]
+    net_host_start(mut h, 7.0)
+    for now in 0..400u64 {
+        if now == 3 || now == 210 {
+            let n: u64 = net_host_join(mut h, s.view_of(), 6, mut out).to_u64()
+            net_mix(mut sum, out.view_of()[0..n])
+        }
+        if now == 20 {
+            net_host_join(mut h, s.view_of(), 1, mut out)
+        }
+        if now == 200 {
+            net_host_leave(mut h, 6)
+        }
+        if now == 300 {
+            net_host_seat(mut h, 8)
+        }
+        // Seat 6 sends in bursts (backlog), seat 1 goes quiet half way.
+        let burst: u64 = if now % 20 == 0 { 9 } else if now % 3 == 0 { 1 } else { 0 }
+        for k in 0..burst {
+            up[0] = 1.0
+            up[1] = (now * 10 + k).to_f32()
+            for i in 0..12 {
+                up[2 + i] = ((now + k * 5 + i * 3) % 7).to_f32() / 3.0 - 1.0
+            }
+            net_host_receive(mut h, 6, up.view_of())
+            if now < 100 {
+                net_host_receive(mut h, 1, up.view_of())
+            }
+        }
+        for i in 0..12 {
+            own[i] = ((now + i) % 5).to_f32() / 4.0
+        }
+        let n: u64 = net_host_step(mut h, mut s, own.view_of(), mut out).to_u64()
+        net_mix(mut sum, out.view_of()[0..n])
+    }
+    net_mix(mut sum, h.view_of())
+    assert sum[0] == 5822982093863239849
+}
+
+// ---- Host side
+
+test "net host: inputs are applied one per tick, in order, and acknowledged" {
+    let s = world(1, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 100.0)
+    net_host_join(mut h, s.view_of(), 7, mut out)
+    up[0] = 1.0
+    for seq in 1..=3 {
+        up[1] = seq.to_f32()
+        up[3] = seq.to_f32() / 4.0
+        net_host_receive(mut h, 7, up.view_of())
+    }
+    for tick in 1..=4 {
+        let n: u32 = net_host_step(mut h, mut s, own.view_of(), mut out)
+        let seq: f32 = std.num.min(tick.to_f32(), 3.0)
+        assert n == 32
+        assert out[1] == 100.0 + tick.to_f32()
+        assert out[2] == 129.0
+        assert out[18] == 7.0
+        // Nothing new on the fourth tick: the last input still holds.
+        assert out[19] == seq
+        assert out[21] == seq / 4.0
+    }
+}
+
+test "net host: a quiet player stops after half a second but keeps facing the same way" {
+    let s = world(1, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 0.0)
+    net_host_join(mut h, s.view_of(), 6, mut out)
+    up[0] = 1.0
+    up[1] = 1.0
+    for i in 2..14 {
+        up[i] = 1.0
+    }
+    net_host_receive(mut h, 6, up.view_of())
+    // The input itself, then 30 silent ticks that still repeat it.
+    for _tick in 0..31 {
+        net_host_step(mut h, mut s, own.view_of(), mut out)
+    }
+    assert out[20] == 1.0 && out[21] == 1.0 && out[24] == 1.0
+    net_host_step(mut h, mut s, own.view_of(), mut out)
+    for i in 0..12 {
+        assert out[20 + i] == if i == 2 || i == 3 { 1.0 } else { 0.0 }
+    }
+}
+
+test "net host: whatever backlog builds up, no button press is lost" {
+    verify.property(seed: 11, trials: 60) { mut t =>
+        let s = world(1, 4)
+        let h = buffer(net_host_len().to_u64())
+        let out = buffer(4 + N)
+        let own = buffer(12)
+        let up = buffer(14)
+        net_host_start(mut h, 0.0)
+        net_host_join(mut h, s.view_of(), 6, mut out)
+        up[0] = 1.0
+        // More inputs than the queue holds, before the host gets to tick.
+        let sent: u64 = 1 + t.pick(20)
+        let pressed: Vec<bool> = Vec.filled(12, false)
+        for seq in 1..=sent {
+            up[1] = seq.to_f32()
+            for i in 4..12 {
+                up[2 + i] = if t.pick(10) == 0 { 1.0 } else { 0.0 }
+                if up[2 + i] == 1.0 {
+                    pressed[i] = true
+                }
+            }
+            net_host_receive(mut h, 6, up.view_of())
+        }
+        let seen: Vec<bool> = Vec.filled(12, false)
+        let ack: f32 = 0.0
+        let ordered: bool = true
+        for _tick in 0..6 {
+            net_host_step(mut h, mut s, own.view_of(), mut out)
+            ordered = ordered && out[19] >= ack
+            ack = out[19]
+            for i in 4..12 {
+                if out[20 + i] == 1.0 {
+                    seen[i] = true
+                }
+            }
+        }
+        let kept: bool = true
+        for i in 4..12 {
+            kept = kept && (!pressed[i] || seen[i])
+        }
+        kept && ordered && ack == sent.to_f32()
+    }
+}
+
+// The numbers a browser sends are finite but can be as big as a float gets: mx * cos overflows.
+test "net host: absurdly large inputs cannot poison the match" {
+    let s = world(1, 4)
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 0.0)
+    net_host_join(mut h, s.view_of(), 6, mut out)
+    up[0] = 1.0
+    up[1] = 1.0
+    up[2] = 340000000000000000000000000000000000000.0
+    up[3] = -340000000000000000000000000000000000000.0
+    up[4] = 0.785
+    net_host_receive(mut h, 6, up.view_of())
+    for _tick in 0..5 {
+        net_host_step(mut h, mut s, own.view_of(), mut out)
+    }
+    assert finite(s)
+}
+
+test "net host: junk from a peer leaves it untouched or harmless" {
+    let tried = verify.ReachTracker.new()
+    tried.expect(.Sometimes, "accepted")
+    tried.expect(.Sometimes, "refused")
+    verify.property(seed: 5, trials: 120) { mut t =>
+        let s = world(2, 4)
+        let h = buffer(net_host_len().to_u64())
+        let out = buffer(4 + N)
+        let own = buffer(12)
+        net_host_start(mut h, 0.0)
+        net_host_join(mut h, s.view_of(), 6, mut out)
+        let fine: bool = true
+        for _n in 0..8 {
+            let len: u64 = if t.pick(2) == 0 { 14 } else { t.pick(20) }
+            let m = buffer(len)
+            for i in 0..len {
+                m[i] = if t.pick(2) == 0 { net_draw_junk(mut t) } else { 0.5 }
+            }
+            if len > 0 && t.pick(4) != 0 {
+                m[0] = 1.0
+            }
+            let slot: u32 = if t.pick(2) == 0 { 6 } else { t.pick(40).to_u32() }
+            let before: Vec<f32> = h.clone()
+            net_host_receive(mut h, slot, m.view_of())
+            let changed: bool = !same(before, h)
+            tried.sometimes("accepted", changed)
+            tried.sometimes("refused", !changed)
+            // Only a well-formed message for a seated peer may change anything.
+            fine = fine && (!changed || slot == 6 && len == 14 && m[0] == 1.0)
+            net_host_step(mut h, mut s, own.view_of(), mut out)
+            fine = fine && finite(s) && finite(h)
+        }
+        fine
+    }
+    tried.assert_all()
+}
+
+// ---- Guest side
+
+test "net guest: malformed messages change neither the guest nor the match" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let s = world(1, 4)
+        let g = buffer(net_guest_len(N.to_u32()).to_u64())
+        net_guest_start(mut g)
+        let len: u64 = t.pick(40)
+        let m = buffer(len)
+        for i in 0..len {
+            m[i] = net_draw_junk(mut t)
+        }
+        // A real kind, but a length or a count that cannot be right.
+        if len > 0 && t.pick(3) != 0 {
+            m[0] = (2 + t.pick(2)).to_f32()
+        }
+        // The one well-formed shape this short: a tick for nobody.
+        t.assume(!(len == 4 && m[0] == 2.0 && m[3] == 0.0))
+        let before: Vec<f32> = g.clone()
+        net_guest_receive(mut g, mut s, m.view_of())
+        same(before, g) && same(s, world(1, 4))
+    }
+}
+
+test "net guest: a tick naming a seat that does not exist is dropped whole" {
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    let m = buffer(4 + 28)
+    m[0] = 2.0
+    m[1] = 1.0
+    m[3] = 2.0
+    for bad in [12.0f32, -1.0, 0.5, std.f32.NAN] {
+        m[18] = bad
+        net_guest_receive(mut g, mut s, m.view_of())
+        assert same(g, buffer(g.len()))
+    }
+}
+
+test "net guest: prediction stops at one second when the host goes silent" {
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 0.0)
+    let n: u64 = net_host_join(mut h, s.view_of(), 6, mut out).to_u64()
+    net_guest_receive(mut g, mut s, out.view_of()[0..n])
+    for i in 1..=200 {
+        net_guest_step(mut g, mut s, own.view_of(), mut up)
+        assert up[1] == i.to_f32()
+        assert s[0] == std.num.min(i.to_f32(), 60.0)
+    }
+    // What the host confirmed does not move.
+    assert g[2] == 0.0
+}
+
+test "net guest: a new host's ticks that overtake its snapshot are not lost" {
+    // The guest had confirmed tick 10; the player taking over had only confirmed tick 5.
+    let s = world(1, 4)
+    let g = buffer(net_guest_len(N.to_u32()).to_u64())
+    let h = buffer(net_host_len().to_u64())
+    let out = buffer(4 + N)
+    let own = buffer(12)
+    let up = buffer(14)
+    net_host_start(mut h, 10.0)
+    let n: u64 = net_host_join(mut h, s.view_of(), 6, mut out).to_u64()
+    net_guest_receive(mut g, mut s, out.view_of()[0..n])
+
+    net_guest_new_host(mut g)
+    let theirs = world(1, 4)
+    net_host_start(mut h, 5.0)
+    let snapshot: u64 = net_host_join(mut h, theirs.view_of(), 6, mut out).to_u64()
+    let late: Vec<f32> = out.view_of()[0..snapshot].to_vec()
+    // The snapshot goes in pieces: twelve ticks get there first.
+    for _tick in 0..12 {
+        let len: u64 = net_host_step(mut h, mut theirs, own.view_of(), mut out).to_u64()
+        net_guest_receive(mut g, mut s, out.view_of()[0..len])
+        net_guest_step(mut g, mut s, own.view_of(), mut up)
+    }
+    net_guest_receive(mut g, mut s, late.view_of())
+    net_guest_step(mut g, mut s, own.view_of(), mut up)
+    assert g[2] == h[1]
+    assert same(g.view_of()[16..16 + N].to_vec(), theirs)
+}
+
+// ---- The whole room: random delays, reordering, lost inputs, joins, leaves and a dying host.
+// Four browsers, one of them the host. Exports are only callable from a test body, hence one block.
+
+struct NetPacket {
+    due: u64,
+    peer: u64,
+    up: bool,
+    // The link it was sent on: packets from before a link was cut are gone.
+    life: u64,
+    m: Vec<f32>,
+}
+
+@timeout(ms: 120000)
+test "net room: guests converge on the host through delays, reordering, joins, leaves and takeovers" {
+    let seen = verify.ReachTracker.new()
+    for name in ["join", "leave", "takeover"] {
+        seen.expect(.Reachable, name)
+    }
+    seen.expect(.Sometimes, "a guest was ahead of the heir")
+    let ticks: u64 = 90
+    verify.property(seed: 21, trials: 40) { mut t =>
+        let start = buffer(N)
+        new_match(mut start, t.pick(1000).to_u32(), 0, t.pick(4).to_u32(), 2)
+        let wire: Vec<NetPacket> = []
+        let gb: u64 = net_guest_len(N.to_u32()).to_u64()
+        let g: Vec<Vec<f32>> = [buffer(gb), buffer(gb), buffer(gb), buffer(gb)]
+        let s: Vec<Vec<f32>> = [start.clone(), start.clone(), start.clone(), start.clone()]
+        let seat: Vec<u32> = [0, 0, 0, 0]
+        let on: Vec<bool> = [true, false, false, false]
+        let synced: Vec<bool> = [false, false, false, false]
+        let joining: Vec<bool> = [false, false, false, false]
+        let life: Vec<u64> = [0, 0, 0, 0]
+        let h = buffer(net_host_len().to_u64())
+        let host: u64 = 0
+        let history: Vec<Vec<f32>> = [start.clone()]
+        let own = buffer(12)
+        let up = buffer(14)
+        let out = buffer(4 + N)
+        let agreed: bool = true
+        net_host_start(mut h, 0.0)
+        for now in 0..ticks + 40 {
+            // The last 40 ticks are quiet and quick, so everyone can catch up.
+            let calm: bool = now >= ticks
+            let event: u64 = if calm { 99 } else if now < 3 { 0 } else { t.pick(16) }
+            if event == 0 {
+                for i in 0..4 {
+                    if !on[i] {
+                        let taken: Vec<u8> = []
+                        for k in 0..4 {
+                            if on[k] {
+                                taken.push(seat[k].to_u8())
+                            }
+                        }
+                        let free: u32 = net_free(s[host].view_of(), taken.view_of(), true, t.pick(3).to_u32())
+                        if free < 12 {
+                            on[i] = true
+                            seat[i] = free
+                            g[i] = buffer(gb)
+                            joining[i] = true
+                            seen.reachable("join")
+                        }
+                        break
+                    }
+                }
+            } else if event == 1 {
+                let i: u64 = t.pick(4)
+                if on[i] && i != host {
+                    on[i] = false
+                    life[i] += 1
+                    net_host_leave(mut h, seat[i])
+                    seen.reachable("leave")
+                }
+            } else if event == 2 {
+                // The host leaves; whoever net_heir names carries on from its last confirmed tick.
+                let ids: Vec<u64> = []
+                let seats: Vec<u8> = []
+                let ready: bool = true
+                for i in 0..4 {
+                    if on[i] && i != host {
+                        ids.push(i)
+                        seats.push(seat[i].to_u8())
+                        ready = ready && synced[i]
+                    }
+                }
+                if ready && ids.len() > 0 {
+                    on[host] = false
+                    for i in 0..4 {
+                        life[i] += 1
+                    }
+                    host = ids[net_heir(seats.view_of()).to_u64()]
+                    let tick: f32 = g[host][2]
+                    for k in 0..N {
+                        s[host][k] = g[host][16 + k]
+                    }
+                    net_host_start(mut h, tick)
+                    net_host_seat(mut h, seat[host])
+                    for i in 0..4 {
+                        if on[i] && i != host {
+                            seen.sometimes("a guest was ahead of the heir", g[i][2] > tick)
+                            net_guest_new_host(mut g[i])
+                            joining[i] = true
+                        }
+                    }
+                    history.truncate(tick.to_u64() + 1)
+                    seen.reachable("takeover")
+                }
+            }
+            for i in 0..4 {
+                if joining[i] {
+                    joining[i] = false
+                    synced[i] = false
+                    let n: u64 = net_host_join(mut h, s[host].view_of(), seat[i], mut out).to_u64()
+                    // A snapshot is big and arrives after many later messages.
+                    wire.push(NetPacket { due: now + 1 + t.pick(30), peer: i, up: false, life: life[i], m: out.view_of()[0..n].to_vec() })
+                }
+            }
+            // Deliver what is due.
+            let later: Vec<NetPacket> = []
+            for k in 0..wire.len() {
+                let i: u64 = wire[k].peer
+                if wire[k].life != life[i] {
+                    continue
+                }
+                let m: Vec<f32> = wire[k].m.clone()
+                if wire[k].due > now {
+                    later.push(NetPacket { due: wire[k].due, peer: i, up: wire[k].up, life: life[i], m: move m })
+                } else if wire[k].up {
+                    net_host_receive(mut h, seat[i], m.view_of())
+                } else {
+                    net_guest_receive(mut g[i], mut s[i], m.view_of())
+                    synced[i] = synced[i] || m[0] == 3.0
+                }
+            }
+            wire = later
+            net_draw_own(mut own, mut t)
+            let len: u64 = net_host_step(mut h, mut s[host], own.view_of(), mut out).to_u64()
+            history.push(s[host].clone())
+            for i in 0..4 {
+                if !on[i] || i == host {
+                    continue
+                }
+                let slow: u64 = if calm { 0 } else { t.pick(8) }
+                wire.push(NetPacket { due: now + 1 + slow, peer: i, up: false, life: life[i], m: out.view_of()[0..len].to_vec() })
+                net_draw_own(mut own, mut t)
+                net_guest_step(mut g[i], mut s[i], own.view_of(), mut up)
+                // Inputs are sometimes lost.
+                if calm || t.pick(10) != 0 {
+                    let lag: u64 = if calm { 0 } else { t.pick(8) }
+                    wire.push(NetPacket { due: now + 1 + lag, peer: i, up: true, life: life[i], m: up.clone() })
+                }
+                if synced[i] {
+                    let at: u64 = g[i][2].to_u64()
+                    agreed = agreed && at < history.len() && same(g[i].view_of()[16..16 + N].to_vec(), history[at].clone())
+                }
+            }
+        }
+        for i in 0..4 {
+            if on[i] && i != host {
+                // Still following, and in a seat of its own.
+                agreed = agreed && synced[i] && g[i][2] + 1.0 >= h[1]
+                for k in 0..4 {
+                    agreed = agreed && (k == i || !on[k] || seat[k] != seat[i])
+                }
+            }
+        }
+        agreed && finite(s[host].clone())
+    }
+    seen.assert_all()
+}
+
+// ---- The lobby, every reachable seating of it.
+
+// `free[mask * 3 + side]` is net_free's answer for that seating.
+struct NetLobby {
+    size: u32,
+    running: bool,
+    free: Vec<u32>,
+}
+
+@derive(Copy)
+enum NetMove {
+    Join { side: u32 },
+    Leave { seat: u32 },
+    Switch { seat: u32 },
+}
+
+fn net_team(mask: u32, side: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0..6u32 {
+        n += (mask >> (side * 6 + i)) & 1
+    }
+    n
+}
+
+fn net_seat_for(m: NetLobby, mask: u32, side: u32) -> u32 {
+    m.free[(mask * 3 + side).to_u64()]
+}
+
+impl verify.Model<u32, NetMove> for NetLobby {
+    // The host starts in seat 0.
+    fn init(_m: Self, mut out: Vec<u32>) {
+        out.push(1)
+    }
+
+    fn actions(_m: Self, mask: u32, mut out: Vec<NetMove>) {
+        for side in 0..3u32 {
+            out.push(NetMove.Join { side })
+        }
+        for seat in 0..12u32 {
+            if (mask >> seat) & 1 == 1 {
+                out.push(NetMove.Leave { seat })
+                out.push(NetMove.Switch { seat })
+            }
+        }
+    }
+
+    fn step(m: Self, mask: u32, a: NetMove) -> Option<u32> {
+        match (a) {
+            .Join { side } => {
+                let to: u32 = net_seat_for(m, mask, side)
+                if to < 12 { Option.Some(mask | (1 << to)) } else { Option.None }
+            }
+            .Leave { seat } => Option.Some(mask - (1 << seat)),
+            .Switch { seat } => {
+                let to: u32 = net_seat_for(m, mask, 1 - seat / 6)
+                if !m.running && to < 12 { Option.Some(mask - (1 << seat) | (1 << to)) } else { Option.None }
+            }
+        }
+    }
+
+    fn check(m: Self, mask: u32, mut broken: Vec<verify.FailureId>) {
+        let size: u32 = if m.running { m.size } else { 6 }
+        for side in 0..3u32 {
+            let to: u32 = net_seat_for(m, mask, side)
+            // Room left on the wanted side: how many seats of it the match size still has.
+            let used: u32 = if side == 2 { net_team(mask, 0) + net_team(mask, 1) } else { net_team(mask, side) }
+            let room: u32 = if side == 2 { size * 2 } else { size }
+            if to == 12 && used < room || to < 12 && used >= room {
+                broken.push(verify.FailureId.invariant("join", .Custom("full exactly when the side is full")))
+            }
+            if to < 12 && ((mask >> to) & 1 == 1 || to % 6 >= size || side < 2 && to / 6 != side) {
+                broken.push(verify.FailureId.invariant("join", .Custom("a new seat is free, in play and on the side asked")))
+            }
+        }
+    }
+}
+
+test "net lobby: no two players ever share a seat, and a room is full only when it is" {
+    // A waiting lobby seats up to six a side whatever the match size, so one case covers it.
+    for size in 1..=7u32 {
+        let running: bool = size < 7
+        let s = net_sized(if running { size } else { 1 })
+        let free: Vec<u32> = []
+        for mask in 0..4096u32 {
+            let seats = net_seats(mask)
+            for side in 0..3u32 {
+                free.push(net_free(s.view_of(), seats.view_of(), running, side))
+            }
+        }
+        let sp = verify.spec<NetLobby, u32, NetMove>(NetLobby { size: if running { size } else { 1 }, running, free })
+        let space = sp.explore(.{ name: "lobby" })
+        // Every subset of the seats in play is reachable, and nothing else.
+        assert space.states_len() == if running { 1u64 << (size * 2) } else { 4096 }
+    }
+}
+
+test "net lobby: players who only ever join are split evenly" {
+    let s = net_sized(6)
+    let mask: u32 = 0
+    for n in 1..=12u32 {
+        let seats = net_seats(mask)
+        mask = mask | (1 << net_free(s.view_of(), seats.view_of(), false, 2))
+        assert net_team(mask, 0) == (n + 1) / 2
+        assert net_team(mask, 1) == n / 2
+    }
+    assert net_free(s.view_of(), net_seats(mask).view_of(), false, 2) == 12
+}
+
+test "net lobby: every seating has exactly one heir, whatever order the list is in" {
+    let none: Vec<u8> = []
+    assert net_heir(none.view_of()) == 0
+    for mask in 1..4096u32 {
+        let seats = net_seats(mask)
+        let reversed: Vec<u8> = []
+        for i in 0..seats.len() {
+            reversed.push(seats[seats.len() - 1 - i])
+        }
+        let first: u64 = net_heir(seats.view_of()).to_u64()
+        let second: u64 = net_heir(reversed.view_of()).to_u64()
+        assert seats[first] == reversed[second]
+        for i in 0..seats.len() {
+            assert seats[first] <= seats[i]
+        }
+    }
+}
+
+test "net lobby: of two hosts exactly one gives way" {
+    let values: Vec<f64> = [0.0, 1.0, 2.0]
+    let rooms: Vec<Vec<f64>> = []
+    for e in values {
+        for size in values {
+            for nonce in values {
+                rooms.push([e, size, nonce])
+            }
+        }
+    }
+    // gives[a * n + b]: host a gives way to host b.
+    let n: u64 = rooms.len()
+    let gives: Vec<bool> = []
+    for a in 0..n {
+        for b in 0..n {
+            gives.push(net_outranked(rooms[a][0], rooms[a][1], rooms[a][2], rooms[b][0], rooms[b][1], rooms[b][2]))
+        }
+    }
+    for a in 0..rooms.len() {
+        for b in 0..rooms.len() {
+            if a == b {
+                assert !gives[a * n + b]
+                continue
+            }
+            assert gives[a * n + b] != gives[b * n + a]
+            // No circles: three hosts cannot all give way to one another.
+            for c in 0..rooms.len() {
+                if gives[a * n + b] && gives[b * n + c] {
+                    assert gives[a * n + c]
+                }
+            }
+        }
+    }
+}
+
+test "net lobby: only the host, or a quiet host's heir, may speak for the room" {
+    for has_host in [false, true] {
+        for from_host in [false, true] {
+            for from_heir in [false, true] {
+                for quiet in [0.0f64, 3999.9, 4000.0, 20000.0] {
+                    let stranger: bool = has_host && !from_host && !from_heir
+                    let early: bool = has_host && !from_host && quiet < 4000.0
+                    assert net_accepts(has_host, from_host, from_heir, quiet) == !(stranger || early)
+                }
+            }
+        }
+    }
+}
+
+test "net lobby: the roster names every player once, for every seating" {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    for mask in 1..4096u32 {
+        let seats = net_seats(mask)
+        let mine: u32 = seats[0].to_u32()
+        let n: u64 = net_roster_text(seats.view_of(), mine, 0, mut out).to_u64()
+        assert n < 256
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(out.view_of()[0..n])
+        let line = text.to_str()?
+        assert line.contains("You")
+        assert line.split("Player ").len() == seats.len()
+        assert line.contains("bots") == (net_team(mask, 0) == 0 || net_team(mask, 1) == 0)
+    }
+    // A short buffer gets the beginning and nothing past its end.
+    let small: Vec<u8> = Vec.filled(4, 0)
+    let one: Vec<u8> = [0]
+    assert net_roster_text(one.view_of(), 0, 0, mut small) == 4
+    assert small[0] == 66 && small[3] == 101
+}

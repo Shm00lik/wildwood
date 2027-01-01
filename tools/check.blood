@@ -18,7 +18,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         let entries = std.sys.Fs.list(".")?
         for i in 0..entries.len() {
             let name: str = entries[i].name.clone()
-            if name.ends_with(".blood") {
+            if name.ends_with(".blood") || name == "package.lock" {
                 let text = std.sys.Fs.read_text(name)?
                 if name == "package.blood" {
                     text = text.replace(", common: Link { ld_flags: [\"--allow-undefined\"] }", "")

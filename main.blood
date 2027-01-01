@@ -14,6 +14,11 @@ const SIDE: u64 = 97
 const HALF: f32 = 46.0
 const WATER: f32 = -1.1
 const PI: f32 = 3.14159265
+// The values of s[15]; the last two are the solo modes.
+const TEAM_DEATHMATCH: f32 = 0.0
+const MOVING_ZONE: f32 = 1.0
+const ROYALE: f32 = 2.0
+const FREE_FOR_ALL: f32 = 3.0
 // header: 0 tick, 1 rng, 2 match ticks (0 = endless), 3 blue, 4 red, 5 prop count, 6 over timer,
 //   10 noise seed, 11 storm 0..1, 12 zone x, 13 zone z, 14 zone holder (0 none, 1 blue, 2 red),
 //   15 mode (0 team deathmatch, 1 moving zone, 2 battle royale, 3 free for all),
@@ -27,7 +32,7 @@ const PI: f32 = 3.14159265
 // grenade: x, y, z, vx, vy, vz, fuse, owner, burst tick
 // prop: x, z, block radius, height, kind (0 pine, 1 oak, 2 aspen, 3 boulder, 4 bush, 5 fern, 6 stump)
 
-fn rand(mut s: [f32]) -> f32 {
+fn rand(mut s: [f32]) -> f32 ensures { r => r >= 0.0 && r < 1.0 } {
     let v: f32 = s[1] * 75.0 + 74.0
     let r: f32 = v - std.f32.floor(v / 65537.0) * 65537.0
     s[1] = r
@@ -148,7 +153,7 @@ fn move_zone(mut s: [f32]) {
 }
 
 fn solo(s: [f32]) -> bool {
-    s[15] >= 2.0
+    s[15] >= ROYALE
 }
 
 fn playing(s: [f32], i: u64) -> bool {
@@ -192,17 +197,17 @@ fn respawn_solo(mut s: [f32], i: u64) {
     s[u + 3] = std.f32.atan2(s[u], s[u + 2])
 }
 
-fn spawn(mut s: [f32], i: u64) {
+fn spawn(mut s: [f32], i: u64) requires i < UNITS {
     let u: u64 = U0 + i * US
     if solo(s) && s[0] > 0.0 {
         respawn_solo(mut s, i)
     } else if solo(s) {
         let a: f32 = (i % 6).to_f32() / s[19] * PI * 2.0 + (i / 6).to_f32() * PI / s[19] + rand(mut s) * 0.3
         // Royale starts out at the rim, facing away from each other.
-        let ring: f32 = if s[15] == 2.0 { 43.0 } else { 36.0 }
+        let ring: f32 = if s[15] == ROYALE { 43.0 } else { 36.0 }
         s[u] = std.f32.cos(a) * ring
         s[u + 2] = std.f32.sin(a) * ring
-        s[u + 3] = std.f32.atan2(s[u], s[u + 2]) + (if s[15] == 2.0 { PI } else { 0.0 })
+        s[u + 3] = std.f32.atan2(s[u], s[u + 2]) + (if s[15] == ROYALE { PI } else { 0.0 })
     } else {
         let side: f32 = if s[u + 6] == 0.0 { 1.0 } else { -1.0 }
         s[u] = rand(mut s) * 40.0 - 20.0
@@ -242,7 +247,7 @@ fn new_match(mut s: [f32], seed: u32, ticks: u32, mode: u32, size: u32) {
     s[23] = (seed % 60000).to_f32()
     s[1] = s[23] + 1.0
     s[10] = (seed % 1000).to_f32()
-    s[2] = if mode == 2 { 0.0 } else { ticks.to_f32() }
+    s[2] = if mode.to_f32() == ROYALE { 0.0 } else { ticks.to_f32() }
     s[15] = mode.to_f32()
     s[16] = -1000.0
     s[19] = std.num.clamp(size.to_f32(), 1.0, 6.0)
@@ -262,7 +267,7 @@ fn new_match(mut s: [f32], seed: u32, ticks: u32, mode: u32, size: u32) {
 }
 
 // How far a ray travels before ground, a trunk, a rock or a stump stops it.
-fn reach(s: [f32], ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, far: f32) -> f32 {
+fn reach(s: [f32], ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, far: f32) -> f32 ensures { r => r <= far } {
     let best: f32 = far
     loop (t: f32 = 0.7) {
         if t >= far {
@@ -335,7 +340,7 @@ fn noise_at(mut s: [f32], x: f32, z: f32, team: f32) {
     }
 }
 
-fn damage(mut s: [f32], from: u64, to: u64, amount: f32) {
+fn damage(mut s: [f32], from: u64, to: u64, amount: f32) requires from < UNITS && to < UNITS {
     let u: u64 = U0 + from * US
     let v: u64 = U0 + to * US
     if s[v + 5] <= 0.0 {
@@ -355,7 +360,7 @@ fn damage(mut s: [f32], from: u64, to: u64, amount: f32) {
         s[v + 21] += 1.0
         if s[u + 6] != s[v + 6] {
             s[u + 20] += 1.0
-            if s[15] == 0.0 {
+            if s[15] == TEAM_DEATHMATCH {
                 let score: u64 = 3 + s[u + 6].to_u64()
                 s[score] += 1.0
             }
@@ -363,7 +368,7 @@ fn damage(mut s: [f32], from: u64, to: u64, amount: f32) {
     }
 }
 
-fn shoot(mut s: [f32], i: u64, spread: f32, human: bool) {
+fn shoot(mut s: [f32], i: u64, spread: f32, human: bool) requires i < UNITS {
     let u: u64 = U0 + i * US
     let pistol: bool = s[u + 7] == 1.0
     let ammo: u64 = u + (if pistol { 9 } else { 8 })
@@ -415,7 +420,7 @@ fn shoot(mut s: [f32], i: u64, spread: f32, human: bool) {
     }
 }
 
-fn throw_nade(mut s: [f32], i: u64) {
+fn throw_nade(mut s: [f32], i: u64) requires i < UNITS {
     let u: u64 = U0 + i * US
     if s[u + 24] <= 0.0 {
         return
@@ -452,7 +457,7 @@ fn step_nades(mut s: [f32]) {
         let z: f32 = s[g + 2] + s[g + 5]
         for k in 0..s[5].to_u64() {
             let p: u64 = P0 + k * 5
-            if s[p + 2] > 0.0 && s[p + 4] != 4.0 && len(x - s[p], z - s[p + 1]) < s[p + 2] {
+            if s[p + 2] > 0.0 && s[p + 4] != 4.0 && len(x - s[p], z - s[p + 1]) < s[p + 2] && s[g + 1] < ground(s, s[p], s[p + 1]) + s[p + 3] {
                 s[g + 3] *= -0.4
                 s[g + 5] *= -0.4
                 x = s[g]
@@ -536,9 +541,9 @@ fn settle(mut s: [f32], u: u64) {
     }
 }
 
-fn bot(mut s: [f32], i: u64, humans: u32) {
+fn bot(mut s: [f32], i: u64, humans: u32) requires i < UNITS {
     let u: u64 = U0 + i * US
-    let royal: bool = s[15] == 2.0
+    let royal: bool = s[15] == ROYALE
     let hurt: bool = s[u + 31] > 0.0 && s[0] - s[u + 31] < 240.0
     // Each place in a squad has its own skill, 0 (sloppy) to 1 (sharp), the same on both sides.
     let skill: f32 = (i % 6).to_f32() / 5.0
@@ -579,14 +584,14 @@ fn bot(mut s: [f32], i: u64, humans: u32) {
     // Where to head: inside the circle, the zone, the last contact, or else a patrol point that keeps changing.
     let outside: bool = royal && len(s[u] - s[12], s[u + 2] - s[13]) > s[20] - 3.0
     // Four of each squad fight over the zone; the other two hunt.
-    let holder: bool = s[15] == 1.0 && i % 6 >= 2
+    let holder: bool = s[15] == MOVING_ZONE && i % 6 >= 2
     let chase: bool = s[u + 27] > 0.0 && (!royal || hurt || s[0] > 900.0 && len(s[u] - s[u + 25], s[u + 2] - s[u + 26]) < 14.0)
     let leg: f32 = std.f32.floor((s[0] + i.to_f32() * 97.0) / 420.0)
     let px: f32 = hash(i.to_f32(), leg, s[10]) - 0.5
     let pz: f32 = hash(leg, i.to_f32(), s[10] + 5.0) - 0.5
     let gx: f32 = px * 70.0
     let gz: f32 = (if s[u + 6] == 0.0 { -1.0 } else { 1.0 }) * (pz * 44.0 + 12.0)
-    if s[15] == 3.0 {
+    if s[15] == FREE_FOR_ALL {
         gz = pz * 70.0
     }
     if royal {
@@ -675,7 +680,7 @@ fn bot(mut s: [f32], i: u64, humans: u32) {
 }
 
 // 12 inputs per soldier: strafe, forward, yaw, pitch, fire, reload, sprint, jump, crouch, swap, grenade, aim
-fn player(mut s: [f32], input: [f32], i: u64) {
+fn player(mut s: [f32], input: [f32], i: u64) requires i < UNITS {
     let u: u64 = U0 + i * US
     let k: u64 = i * 12
     s[u + 3] = input[k + 2]
@@ -691,8 +696,9 @@ fn player(mut s: [f32], input: [f32], i: u64) {
     if now / 2 % 2 == 1 && held / 2 % 2 == 0 {
         throw_nade(mut s, i)
     }
-    let mx: f32 = input[k + 0]
-    let mz: f32 = input[k + 1]
+    // Peers send their own numbers: huge ones would overflow to inf / inf and leave a NaN position.
+    let mx: f32 = std.num.clamp(input[k + 0], -1000000.0, 1000000.0)
+    let mz: f32 = std.num.clamp(input[k + 1], -1000000.0, 1000000.0)
     let m: f32 = std.num.max(1.0, len(mx, mz))
     let sprinting: bool = input[k + 6] > 0.5 && mz > 0.5
     // Crouching at a sprint starts a slide.
@@ -800,13 +806,13 @@ fn advance(mut s: [f32], input: [f32], humans: u32) {
         if s[u + 5] <= 0.0 {
             s[u + 12] -= 1.0
             s[u + 19] = 0.0
-            if s[u + 12] <= 0.0 && s[15] != 2.0 {
+            if s[u + 12] <= 0.0 && s[15] != ROYALE {
                 spawn(mut s, i)
             }
             continue
         }
         // Five seconds without a hit and wounds close, except outside the royale circle.
-        if s[0] - s[u + 31] > 300.0 && (s[15] != 2.0 || len(s[u] - s[12], s[u + 2] - s[13]) <= s[20]) {
+        if s[0] - s[u + 31] > 300.0 && (s[15] != ROYALE || len(s[u] - s[12], s[u + 2] - s[13]) <= s[20]) {
             s[u + 5] = std.num.min(100.0, s[u + 5] + 0.1)
         }
         s[u + 10] -= 1.0
@@ -830,10 +836,10 @@ fn advance(mut s: [f32], input: [f32], humans: u32) {
         }
         settle(mut s, u)
     }
-    if s[15] == 1.0 {
+    if s[15] == MOVING_ZONE {
         zone_score(mut s)
     }
-    if s[15] == 2.0 {
+    if s[15] == ROYALE {
         royale(mut s)
     }
 }

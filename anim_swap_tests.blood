@@ -1,0 +1,114 @@
+namespace shooter
+
+// Weapon switching as a state machine: the gun dips out of sight, changes hands only at the bottom,
+// and rises again. The model is explored exhaustively, then the real anim_view is walked along every edge.
+// (verify's `conform` can't be used: an @export may only be called from a test body, not from a Sut impl.)
+
+// How far lowered, in tenths, at a 0.1 s frame: down 0.9 a frame, up 0.5 a frame.
+@derive(Copy, Eq, Hash, Show)
+enum AnimDip { Up, Low, Half, Dipped, Down }
+
+@derive(Copy, Eq, Hash, Show)
+struct AnimSwap { held: u32, dip: AnimDip }
+
+@derive(Copy, Eq, Show)
+struct AnimFrame { want: u32, shown: bool }
+
+@derive(Copy)
+struct AnimSwapModel {}
+
+fn anim_next(s: AnimSwap, a: AnimFrame) -> AnimSwap {
+    let dip: AnimDip = if !a.shown {
+        AnimDip.Down
+    } else if a.want != s.held {
+        match s.dip {
+            .Up => AnimDip.Dipped,
+            .Low => AnimDip.Down,
+            .Half => AnimDip.Down,
+            .Dipped => AnimDip.Down,
+            .Down => AnimDip.Down,
+        }
+    } else {
+        match s.dip {
+            .Up => AnimDip.Up,
+            .Low => AnimDip.Up,
+            .Half => AnimDip.Up,
+            .Dipped => AnimDip.Low,
+            .Down => AnimDip.Half,
+        }
+    }
+    AnimSwap { held: if dip == AnimDip.Down { a.want } else { s.held }, dip }
+}
+
+impl verify.Model<AnimSwap, AnimFrame> for AnimSwapModel {
+    fn init(_m: Self, mut out: Vec<AnimSwap>) {
+        out.push(AnimSwap { held: 0, dip: AnimDip.Down })
+    }
+    fn actions(_m: Self, _s: AnimSwap, mut out: Vec<AnimFrame>) {
+        for want in 0..2 {
+            out.push(AnimFrame { want: want.to_u32(), shown: true })
+            out.push(AnimFrame { want: want.to_u32(), shown: false })
+        }
+    }
+    fn step(_m: Self, s: AnimSwap, a: AnimFrame) -> Option<AnimSwap> {
+        .Some(anim_next(s, a))
+    }
+}
+
+impl verify.Named<AnimFrame> for AnimSwapModel {
+    fn action_name(_m: Self, a: AnimFrame) -> str {
+        "want ${a.want} shown ${a.shown}"
+    }
+}
+
+fn anim_observe(view: [f32]) -> AnimSwap {
+    let tenths: u64 = std.f32.round(view[1] * 10.0).to_u64()
+    let dip: AnimDip = if tenths == 0 { AnimDip.Up } else if tenths == 4 { AnimDip.Low } else if tenths == 5 { AnimDip.Half } else if tenths == 9 { AnimDip.Dipped } else { AnimDip.Down }
+    AnimSwap { held: view[0].to_u32(), dip }
+}
+
+test "the weapon swap model is finite and anim_view follows every edge of it" {
+    let spec = verify.spec<AnimSwapModel, AnimSwap, AnimFrame>(AnimSwapModel {})
+    let found = spec.try_explore(.{ name: "swap" })
+    found.verdict.assert_proved()
+    let states: u64 = found.space.states_len()
+    // Both weapons at every height the model can reach.
+    assert states >= 8
+    let state: Vec<f32> = Vec.filled(416, 0.0)
+    let view: Vec<f32> = Vec.filled(32, 0.0)
+    // template.html starts with the weapon lowered.
+    view[1] = 1.0
+    let model: AnimSwap = AnimSwap { held: 0, dip: AnimDip.Down }
+    let edges: Set<str> = Set.new<str>()
+    let rng: u64 = 1
+    for _ in 0..4000 {
+        rng = rng * 48271 % 2147483647
+        let a: AnimFrame = AnimFrame { want: (rng / 7 % 2).to_u32(), shown: rng / 97 % 5 != 0 }
+        let _ = edges.insert("$model ${a.want} ${a.shown}")
+        model = anim_next(model, a)
+        state[32 + 7] = a.want.to_f32()
+        pose_view(mut view, state, 0, 0.0, 0.0, 0.0, 0.1, 0, if a.shown { 1 } else { 0 })
+        assert anim_observe(view) == model
+    }
+    assert edges.len() == states * 4
+}
+
+test "holding a switch key brings the other weapon up within a few frames at any frame rate" {
+    verify.property(seed: 31, trials: 200) { mut t =>
+        let s: Vec<f32> = Vec.filled(416, 0.0)
+        let v: Vec<f32> = Vec.filled(32, 0.0)
+        v[1] = 1.0
+        let dt: f32 = (1 + t.pick(50)).to_f32() / 1000.0
+        // Random flapping first, then a steady wish.
+        for _ in 0..t.pick(30) {
+            s[32 + 7] = t.pick(2).to_f32()
+            pose_view(mut v, s, 0, 0.0, 0.0, 0.0, dt, 0, t.pick(2).to_u32())
+        }
+        s[32 + 7] = t.pick(2).to_f32()
+        // At the slowest 1 ms frame: 112 frames down, 200 up.
+        for _ in 0..320 {
+            pose_view(mut v, s, 0, 0.0, 0.0, 0.0, dt, 0, 1)
+        }
+        v[0] == s[32 + 7] && v[1] == 0.0
+    }
+}

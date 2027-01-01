@@ -1,0 +1,244 @@
+namespace shooter
+
+// The weapon handling and the royale match flow stated as small state machines, explored in full and
+// then checked move by move against the running game.
+
+// ---- Weapons: what you hold and what is loaded, once the dust has settled after each button.
+
+@derive(Copy, std.Eq, std.Hash)
+struct SimGun {
+    pistol: bool,
+    rifle: u64,
+    sidearm: u64,
+}
+
+@derive(Copy)
+enum SimPull {
+    Fire,
+    Reload,
+    Swap,
+}
+
+@derive(Copy)
+struct SimGunModel {}
+
+impl verify.Model<SimGun, SimPull> for SimGunModel {
+    fn init(_m: Self, mut out: Vec<SimGun>) {
+        out.clear()
+        out.push(SimGun { pistol: false, rifle: 5, sidearm: 12 })
+    }
+
+    fn actions(_m: Self, _s: SimGun, mut out: Vec<SimPull>) {
+        out.clear()
+        out.push(.Fire)
+        out.push(.Reload)
+        out.push(.Swap)
+    }
+
+    fn step(_m: Self, s: SimGun, a: SimPull) -> Option<SimGun> {
+        let next = SimGun { pistol: s.pistol, rifle: s.rifle, sidearm: s.sidearm }
+        match a {
+            // The last round starts a reload by itself.
+            .Fire => if s.pistol {
+                next.sidearm = if s.sidearm == 1 { 12 } else { s.sidearm - 1 }
+            } else {
+                next.rifle = if s.rifle == 1 { 5 } else { s.rifle - 1 }
+            },
+            .Reload => if s.pistol {
+                next.sidearm = 12
+            } else {
+                next.rifle = 5
+            },
+            .Swap => next.pistol = !s.pistol,
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: SimGun, mut broken: Vec<verify.FailureId>) {
+        if s.rifle == 0 || s.rifle > 5 || s.sidearm == 0 || s.sidearm > 12 {
+            broken.push(verify.FailureId.invariant("ammo", .Custom("out of range")))
+        }
+    }
+}
+
+impl verify.Named<SimPull> for SimGunModel {
+    fn action_name(_m: Self, a: SimPull) -> str {
+        match a {
+            .Fire => "fire",
+            .Reload => "reload",
+            .Swap => "swap",
+        }
+    }
+}
+
+struct SimGunSut {
+    a: SimArena,
+}
+
+impl verify.Sut<SimGun, SimPull> for SimGunSut {
+    fn reset(mut sut: Self) {
+        sut.a = sim_arena(0)
+        sut.a.place(0, 0.0, 10.0, true)
+    }
+
+    fn apply(mut sut: Self, a: SimPull) fails { verify.Refused } {
+        let button: u64 = match a {
+            .Fire => SIM_IN_FIRE,
+            .Reload => SIM_IN_RELOAD,
+            .Swap => SIM_IN_SWAP,
+        }
+        sut.a.tap(0, button)
+        // Long enough for any cooldown and any reload to finish.
+        sut.a.ticks(160)
+    }
+
+    fn observe(sut: Self) -> SimGun {
+        SimGun { pistol: sut.a.at(0, 7) == 1.0, rifle: sut.a.at(0, 8).to_u64(), sidearm: sut.a.at(0, 9).to_u64() }
+    }
+}
+
+test "weapon handling matches its model in every reachable state" {
+    let sp = verify.spec<SimGunModel, SimGun, SimPull>(SimGunModel {})
+    let space = sp.explore(.{ name: "guns", deadlock: true })
+    assert space.states_len() == 120
+    let sut = SimGunSut { a: sim_arena(0) }
+    sp.conform(space, mut sut, .{ name: "guns" })
+}
+
+// ---- Royale flow: four fighters are shot one by one until one is left, then everyone returns.
+
+// Bit i is fighter i (soldiers 0, 1, 6, 7).
+@derive(Copy, std.Eq, std.Hash)
+struct SimRound {
+    alive: u64,
+    over: bool,
+}
+
+@derive(Copy)
+enum SimEvent {
+    Kill(u64),
+    Restart,
+}
+
+@derive(Copy)
+struct SimRoundModel {}
+
+fn sim_fighter(i: u64) -> u64 {
+    if i < 2 { i } else { i + 4 }
+}
+
+fn sim_left(alive: u64) -> u64 {
+    (alive & 1) + (alive >> 1 & 1) + (alive >> 2 & 1) + (alive >> 3 & 1)
+}
+
+impl verify.Model<SimRound, SimEvent> for SimRoundModel {
+    fn init(_m: Self, mut out: Vec<SimRound>) {
+        out.clear()
+        out.push(SimRound { alive: 15, over: false })
+    }
+
+    fn actions(_m: Self, s: SimRound, mut out: Vec<SimEvent>) {
+        out.clear()
+        if s.over {
+            out.push(.Restart)
+            return
+        }
+        for i in 0..4 {
+            if s.alive >> i.to_u32() & 1 == 1 {
+                out.push(.Kill(i))
+            }
+        }
+    }
+
+    fn step(_m: Self, s: SimRound, a: SimEvent) -> Option<SimRound> {
+        match a {
+            .Restart => if s.over { .Some(SimRound { alive: 15, over: false }) } else { .None },
+            .Kill(i) => {
+                if s.over || s.alive >> i.to_u32() & 1 == 0 {
+                    return .None
+                }
+                let alive: u64 = s.alive - (1u64 << i.to_u32())
+                .Some(SimRound { alive, over: sim_left(alive) <= 1 })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SimRound, mut broken: Vec<verify.FailureId>) {
+        if s.over != (sim_left(s.alive) <= 1) || sim_left(s.alive) == 0 {
+            broken.push(verify.FailureId.invariant("winner", .Custom("not exactly one")))
+        }
+    }
+}
+
+impl verify.Named<SimEvent> for SimRoundModel {
+    fn action_name(_m: Self, a: SimEvent) -> str {
+        match a {
+            .Kill(i) => "kill $i",
+            .Restart => "restart",
+        }
+    }
+}
+
+@derive(Copy)
+enum SimGoal {
+    Fresh,
+}
+
+impl verify.Temporal<SimRound, SimEvent, SimGoal, u64> for SimRoundModel {
+    fn holds(_m: Self, p: SimGoal, s: SimRound) -> bool {
+        match p {
+            .Fresh => s.alive == 15 && !s.over,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<SimGoal>>, mut _fair: Vec<verify.Fairness<u64>>) {
+        props.push(.AlwaysEventually { pred: .Fresh })
+    }
+}
+
+struct SimRoundSut {
+    a: SimArena,
+}
+
+impl verify.Sut<SimRound, SimEvent> for SimRoundSut {
+    fn reset(mut sut: Self) {
+        sut.a = sim_arena(2)
+        // Standing together at the centre of the circle, people who hold still.
+        for i in 0..4 {
+            sut.a.place(sim_fighter(i), i.to_f32() * 2.0, 30.0, true)
+        }
+    }
+
+    fn apply(mut sut: Self, a: SimEvent) fails { verify.Refused } {
+        match a {
+            .Kill(i) => {
+                let v: u64 = sim_fighter(i)
+                damage(mut sut.a.s, v, v, 500.0)
+                sut.a.ticks(1)
+            },
+            .Restart => {
+                sut.a.ticks(480)
+                // A new match puts all twelve back; the model only follows its four.
+                SimRoundSut.reset(mut sut)
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> SimRound {
+        let alive: u64 = 0
+        for i in 0..4 {
+            if sut.a.at(sim_fighter(i), 5) > 0.0 {
+                alive += 1u64 << i.to_u32()
+            }
+        }
+        SimRound { alive, over: sut.a.s[6] > 0.0 }
+    }
+}
+
+test "royale rounds always come round again, and the game agrees step by step" {
+    let sp = verify.spec<SimRoundModel, SimRound, SimEvent>(SimRoundModel {})
+    let space = sp.explore(.{ name: "royale", deadlock: true })
+    sp.liveness(space, .{ name: "royale" })
+    let sut = SimRoundSut { a: sim_arena(2) }
+    sp.conform(space, mut sut, .{ name: "royale" })
+}

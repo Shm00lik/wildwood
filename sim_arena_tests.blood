@@ -1,0 +1,132 @@
+namespace shooter
+
+// A flat, empty arena where only the soldiers a test puts there are alive, so every rule can be
+// checked on its own numbers. Soldiers 0..5 are blue, 6..11 red (everyone apart in the solo modes).
+
+const SIM_LEN: u64 = T0 + SIDE * SIDE
+
+// Bit indexes into a soldier's 12 inputs.
+const SIM_IN_STRAFE: u64 = 0
+const SIM_IN_FORWARD: u64 = 1
+const SIM_IN_YAW: u64 = 2
+const SIM_IN_PITCH: u64 = 3
+const SIM_IN_FIRE: u64 = 4
+const SIM_IN_RELOAD: u64 = 5
+const SIM_IN_SPRINT: u64 = 6
+const SIM_IN_JUMP: u64 = 7
+const SIM_IN_CROUCH: u64 = 8
+const SIM_IN_SWAP: u64 = 9
+const SIM_IN_NADE: u64 = 10
+const SIM_IN_AIM: u64 = 11
+
+struct SimArena {
+    s: Vec<f32>,
+    input: Vec<f32>,
+    humans: u32 = 0,
+}
+
+fn sim_arena(mode: u32) -> SimArena {
+    let s: Vec<f32> = Vec.filled(SIM_LEN, 0.0)
+    new_match(mut s, 7, 0, mode, 6)
+    for i in T0..SIM_LEN {
+        s[i] = 0.0
+    }
+    s[5] = 0.0
+    // Everyone waits off stage, far too long to respawn.
+    for i in 0..UNITS {
+        let u: u64 = U0 + i * US
+        s[u + 5] = 0.0
+        s[u + 12] = 1000000000.0
+    }
+    // The zone is out of the way unless a test moves it.
+    s[12] = 0.0
+    s[13] = 30.0
+    SimArena { s, input: Vec.filled(UNITS * 12, 0.0) }
+}
+
+fn SimArena.at(a: SimArena, i: u64, off: u64) -> f32 {
+    a.s[U0 + i * US + off]
+}
+
+fn SimArena.put(mut a: SimArena, i: u64, off: u64, value: f32) {
+    a.s[U0 + i * US + off] = value
+}
+
+// A living soldier standing at (x, z) with a full kit; `human` soldiers obey their inputs.
+fn SimArena.place(mut a: SimArena, i: u64, x: f32, z: f32, human: bool) {
+    let u: u64 = U0 + i * US
+    a.s[u] = x
+    a.s[u + 1] = ground(a.s, x, z)
+    a.s[u + 2] = z
+    a.s[u + 3] = 0.0
+    a.s[u + 4] = 0.0
+    a.s[u + 5] = 100.0
+    a.s[u + 8] = 5.0
+    a.s[u + 9] = 12.0
+    a.s[u + 12] = 0.0
+    a.s[u + 24] = 2.0
+    if human {
+        a.humans = a.humans + (1u32 << i.to_u32())
+    }
+}
+
+fn SimArena.hold(mut a: SimArena, i: u64, button: u64, value: f32) {
+    a.input[i * 12 + button] = value
+}
+
+fn SimArena.ticks(mut a: SimArena, n: u64) {
+    for _ in 0..n {
+        advance(mut a.s, a.input.view_of(), a.humans)
+    }
+}
+
+// Point human i at height `h` above the feet of soldier j.
+fn SimArena.aim_at(mut a: SimArena, i: u64, j: u64, h: f32) {
+    let dx: f32 = a.at(j, 0) - a.at(i, 0)
+    let dz: f32 = a.at(j, 2) - a.at(i, 2)
+    let flat: f32 = std.f32.sqrt(dx * dx + dz * dz)
+    a.hold(i, SIM_IN_YAW, std.f32.atan2(-dx, -dz))
+    a.hold(i, SIM_IN_PITCH, std.f32.atan2(a.at(j, 1) + h - eye(a.s, U0 + i * US), flat))
+}
+
+// One trigger pull: press for a tick, let go for a tick.
+fn SimArena.tap(mut a: SimArena, i: u64, button: u64) {
+    a.hold(i, button, 1.0)
+    a.ticks(1)
+    a.hold(i, button, 0.0)
+    a.ticks(1)
+}
+
+// A prop that ignores the planting rules (add_prop refuses the stream bed).
+fn SimArena.prop(mut a: SimArena, x: f32, z: f32, radius: f32, height: f32, kind: f32) {
+    let n: u64 = a.s[5].to_u64()
+    let p: u64 = P0 + n * 5
+    a.s[p] = x
+    a.s[p + 1] = z
+    a.s[p + 2] = radius
+    a.s[p + 3] = height
+    a.s[p + 4] = kind
+    a.s[5] += 1.0
+}
+
+// Raise the heightmap along a strip of rows, as a wall of earth across z.
+fn SimArena.ridge(mut a: SimArena, z: f32, height: f32) {
+    let row: u64 = (z + 48.0).to_u64()
+    for ix in 0..SIDE {
+        a.s[T0 + row * SIDE + ix] = height
+    }
+}
+
+fn sim_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.01
+}
+
+// A duel: blue soldier 0 at z = 0 facing red soldier 6 who is `d` metres ahead and stands still.
+fn sim_duel(d: f32) -> SimArena {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.place(6, 0.0, 10.0 - d, true)
+    a.hold(0, SIM_IN_AIM, 1.0)
+    a.aim_at(0, 6, 1.0)
+    a
+}

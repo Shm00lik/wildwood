@@ -18,7 +18,9 @@ pub fn world_ground(s: [f32], x: f64, z: f64) -> f64 {
 }
 
 // Park-Miller, the generator the page always used to plant the scenery; the state lives in the caller's buffer.
-fn world_rnd(mut rng: [f64]) -> f64 {
+fn world_rnd(mut rng: [f64]) -> f64
+ensures { r => r >= 0.0 && r < 1.0 }
+{
     let next: u64 = rng[0].to_u64() * 16807 % 2147483647
     rng[0] = next.to_f64()
     next.to_f64() / 2147483647.0
@@ -103,8 +105,12 @@ pub fn world_props(s: [f32], mut out: [f64]) -> u32 {
     for i in 0..260 {
         let a: f64 = i.to_f64() * 2.39996
         let d: f64 = 52.0 + (i % 37).to_f64()
-        let x: f64 = std.f64.cos(a) * d * 1.1
-        let z: f64 = std.f64.sin(a) * d * 1.1
+        let cx: f64 = std.f64.cos(a) * d * 1.1
+        let cz: f64 = std.f64.sin(a) * d * 1.1
+        // Near the diagonals the ring cuts the corners of the square, and these trunks block nothing.
+        let push: f64 = std.f64.max(1.0, 47.0 / std.f64.max(std.f64.copysign(cx, 1.0), std.f64.copysign(cz, 1.0)))
+        let x: f64 = cx * push
+        let z: f64 = cz * push
         let o: u64 = (count + i) * 7
         out[o] = if i % 3 == 0 { 1.0 } else { 0.0 }
         out[o + 1] = x

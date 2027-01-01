@@ -82,3 +82,366 @@ test "a two joint finger is two balls and a segment" {
     assert out[0] == 253.0
     assert out[1] == 1080.0
 }
+
+fn anim_f(mut t: std.Tape, lo: i64, hi: i64) -> f32 {
+    t.int_span(lo * 100, hi * 100).to_f32() / 100.0
+}
+
+// Any soldier slot the page might hand over, including values far past what the match produces.
+fn anim_soldier_any(mut s: Vec<f32>, mut t: std.Tape, u: u64) {
+    s[0] = t.pick(2000000).to_f32()
+    s[u] = anim_f(mut t, -46, 46)
+    s[u + 1] = anim_f(mut t, -2, 12)
+    s[u + 2] = anim_f(mut t, -46, 46)
+    s[u + 3] = anim_f(mut t, -100000, 100000)
+    s[u + 4] = anim_f(mut t, -3, 3)
+    s[u + 5] = t.pick(3).to_f32() * 50.0
+    s[u + 7] = t.pick(2).to_f32()
+    s[u + 8] = t.pick(6).to_f32()
+    s[u + 9] = t.pick(13).to_f32()
+    s[u + 11] = t.pick(141).to_f32()
+    s[u + 13] = s[0] - t.pick(100).to_f32()
+    s[u + 17] = if t.bool() { 0.0 } else { anim_f(mut t, -1, 1) }
+    s[u + 18] = t.pick(3).to_f32()
+    s[u + 19] = anim_f(mut t, 0, 10000)
+}
+
+fn anim_finite(v: [f32]) -> bool {
+    for i in 0..v.len() {
+        if !std.f32.is_finite(v[i]) {
+            return false
+        }
+    }
+    true
+}
+
+test "soldier poses stay finite and in range through any sequence of states" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "dead")
+    rt.expect(.Sometimes, "backwards")
+    rt.expect(.Sometimes, "blending walk and run")
+    verify.property(seed: 32, trials: 150) { mut t =>
+        let s: Vec<f32> = Vec.filled(416, 0.0)
+        // One spare number past the 32 the page allots.
+        let p: Vec<f32> = Vec.filled(33, 0.0)
+        p[32] = 123.0
+        let unit: u64 = t.pick(12)
+        let u: u64 = 32 + unit * 32
+        let ok: bool = true
+        for _ in 0..30 {
+            anim_soldier_any(mut s, mut t, u)
+            if t.bool() {
+                // A step forwards or back, as real movement does.
+                s[u] = p[2] + anim_f(mut t, -1, 1)
+                s[u + 2] = p[3] + anim_f(mut t, -1, 1)
+                s[u + 19] = anim_f(mut t, 0, 8)
+            }
+            let stride: f32 = p[9]
+            pose_soldier(mut p, s, unit.to_u32(), t.pick(51).to_f32() / 1000.0)
+            let _ = rt.sometimes("dead", p[21] == 0.0)
+            let _ = rt.sometimes("backwards", p[9] < stride && p[9] > stride - 0.2)
+            let _ = rt.sometimes("blending walk and run", p[4] > 0.05 && p[5] > 0.05)
+            ok = ok && anim_finite(p) && p[32] == 123.0
+            ok = ok && p[4] >= 0.0 && p[5] >= 0.0 && p[4] + p[5] <= 1.0001 && p[10] >= 0.0 && p[10] <= 1.001
+            ok = ok && p[6] >= 0.0 && p[6] <= 1.0 && p[7] >= 0.0 && p[7] <= 1.0 && p[9] >= 0.0 && p[9] <= 1.0
+            ok = ok && std.f32.abs(p[8]) <= 1.1001 && std.f32.abs(p[26]) <= 0.9 && p[25] >= -0.2701 && p[25] <= -0.2199
+        }
+        ok
+    }
+    rt.assert_all()
+}
+
+test "crouch and slide fold the legs, and only a slide leans forward" {
+    let s: Vec<f32> = anim_world()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    s[32 + 18] = 1.0
+    for _ in 0..60 {
+        pose_soldier(mut p, s, 0, 0.05)
+    }
+    assert near(p[6], 1.0) && near(p[14], 38.0) && near(p[19], -0.2) && p[20] == 1.0
+    s[32 + 18] = 2.0
+    pose_soldier(mut p, s, 0, 0.05)
+    assert near(p[19], 0.35)
+}
+
+test "weapon numbers stay finite and in range through any sequence of states" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "cartridge")
+    rt.expect(.Sometimes, "magazine")
+    rt.expect(.Sometimes, "slide locked back")
+    rt.expect(.Sometimes, "scoped")
+    verify.property(seed: 33, trials: 300) { mut t =>
+        let s: Vec<f32> = Vec.filled(416, 0.0)
+        let v: Vec<f32> = Vec.filled(33, 0.0)
+        v[32] = 123.0
+        anim_soldier_any(mut s, mut t, 32)
+        let zoomed: u32 = t.pick(2).to_u32()
+        let ok: bool = true
+        for _ in 0..25 {
+            if t.pick(4) == 0 {
+                anim_soldier_any(mut s, mut t, 32)
+            }
+            s[0] += 1.0
+            pose_view(mut v, s, 0, anim_f(mut t, -100, 100), anim_f(mut t, -2, 2), anim_f(mut t, 0, 13), 0.05, zoomed, 1)
+            let _ = rt.sometimes("cartridge", v[13] == 1.0)
+            let _ = rt.sometimes("magazine", v[17] == 1.0)
+            let _ = rt.sometimes("slide locked back", v[18] == 0.03)
+            let _ = rt.sometimes("scoped", v[26] == 1.0)
+            ok = ok && anim_finite(v) && v[32] == 123.0 && (v[0] == 0.0 || v[0] == 1.0)
+            ok = ok && v[1] >= 0.0 && v[1] <= 1.0 && v[6] >= 0.0 && v[6] <= 1.0 && v[7] >= 0.0 && v[7] <= 1.0
+            ok = ok && std.f32.abs(v[4]) <= 0.035001 && std.f32.abs(v[5]) <= 0.030001 && v[12] >= -0.0001 && v[12] <= 0.0721
+            ok = ok && std.f32.abs(v[20]) < 0.5 && std.f32.abs(v[21]) < 1.0 && v[22] < -0.3 && v[22] > -1.0 && std.f32.abs(v[23]) < 3.0
+        }
+        ok
+    }
+    rt.assert_all()
+}
+
+test "a whole rifle reload feeds two cartridges and returns the hand to rest" {
+    let s: Vec<f32> = anim_world()
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    let feeds: u64 = 0
+    let showing: f32 = 0.0
+    for left in 0..=140 {
+        s[32 + 11] = (140 - left).to_f32()
+        pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+        if v[13] == 1.0 && showing == 0.0 {
+            feeds += 1
+        }
+        showing = v[13]
+        // Nothing jumps from one tick to the next.
+        assert std.f32.abs(v[9]) <= 0.1 && std.f32.abs(v[10]) <= 0.2 && std.f32.abs(v[11]) <= 0.08
+    }
+    assert feeds == 2
+    assert near(v[9], 0.0) && near(v[10], 0.0) && near(v[11], 0.0) && v[12] == 0.0
+}
+
+test "the pistol magazine shows from tick 49 of 70, and an empty pistol holds its slide back" {
+    let s: Vec<f32> = anim_world()
+    s[32 + 7] = 1.0
+    s[32 + 9] = 0.0
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    v[0] = 1.0
+    pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+    assert v[18] == 0.03 && v[17] == 0.0
+    for gone in 1..70 {
+        s[32 + 11] = (70 - gone).to_f32()
+        pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+        assert v[17] == (if gone >= 21 && gone <= 47 { 1.0 } else { 0.0 })
+        assert v[13] == 0.0
+    }
+}
+
+test "the bolt is worked between shots, but not when the rifle is empty" {
+    let s: Vec<f32> = anim_world()
+    s[32 + 13] = 100.0
+    s[32 + 8] = 3.0
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    let most: f32 = 0.0
+    for age in 0..55 {
+        s[0] = (100 + age).to_f32()
+        pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+        most = std.f32.max(most, v[12])
+        assert (age >= 12 && age < 50) || v[12] == 0.0
+    }
+    assert near(most, 0.072)
+    s[32 + 8] = 0.0
+    s[0] = 130.0
+    pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+    assert v[12] == 0.0 && v[9] == 0.0
+}
+
+test "sway follows the turn the short way round" {
+    let s: Vec<f32> = anim_world()
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    v[2] = 3.13
+    pose_view(mut v, s, 0, -3.13, 0.0, 0.0, 0.05, 0, 1)
+    assert v[4] > 0.0 && v[4] < 0.02
+}
+
+test "a hidden weapon stays lowered and drawn nowhere" {
+    let s: Vec<f32> = anim_world()
+    let v: Vec<f32> = Vec.filled(32, 0.0)
+    pose_view(mut v, s, 0, 0.0, 0.0, 0.0, 0.016, 1, 0)
+    assert v[1] == 1.0 && v[19] == 0.0 && v[26] == 0.0
+}
+
+// A triangle that can be closed: the elbow must keep both bones and bend towards the pole.
+test "any reachable target keeps bone lengths and bends the elbow to the pole side" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "clear pole")
+    verify.property(seed: 34, trials: 400) { mut t =>
+        let r: Vec<f32> = Vec.filled(19, 0.0)
+        r[18] = 123.0
+        for k in 0..3 {
+            r[k] = anim_f(mut t, -5, 5)
+        }
+        let a: f32 = 0.2 + t.pick(100).to_f32() / 200.0
+        let b: f32 = 0.2 + t.pick(100).to_f32() / 200.0
+        r[3] = r[0] + a
+        r[4] = r[1]
+        r[5] = r[2]
+        r[6] = r[3]
+        r[7] = r[4] - b
+        r[8] = r[5]
+        for k in 0..3 {
+            r[9 + k] = r[k] + anim_f(mut t, -1, 1)
+            r[12 + k] = anim_f(mut t, -1, 1)
+        }
+        let d: f32 = dist(r[9] - r[0], r[10] - r[1], r[11] - r[2])
+        t.assume(d > std.f32.abs(a - b) + 0.05 && d < a + b - 0.05)
+        place_elbow(mut r)
+        let upper: f32 = dist(r[15] - r[0], r[16] - r[1], r[17] - r[2])
+        let lower: f32 = dist(r[9] - r[15], r[10] - r[16], r[11] - r[17])
+        let along: f32 = (r[12] * (r[9] - r[0]) + r[13] * (r[10] - r[1]) + r[14] * (r[11] - r[2])) / d
+        let side: f32 = dist(r[12], r[13], r[14])
+        // The pole's part across the arm.
+        let across: f32 = std.f32.sqrt(std.f32.max(0.0, side * side - along * along))
+        if rt.sometimes("clear pole", across > 0.1) {
+            let lean: f32 = (r[15] - r[0]) * r[12] + (r[16] - r[1]) * r[13] + (r[17] - r[2]) * r[14]
+            let mid: f32 = ((r[15] - r[0]) * (r[9] - r[0]) + (r[16] - r[1]) * (r[10] - r[1]) + (r[17] - r[2]) * (r[11] - r[2])) / d
+            if lean - mid * along < -0.001 {
+                return false
+            }
+            return std.f32.abs(upper - a) < 0.01 && std.f32.abs(lower - b) < 0.01 && r[18] == 123.0
+        }
+        anim_finite(r)
+    }
+    rt.assert_all()
+}
+
+test "degenerate arms stay finite, and a target out of reach straightens the arm towards it" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "too far")
+    verify.property(seed: 35, trials: 500) { mut t =>
+        let r: Vec<f32> = Vec.filled(18, 0.0)
+        // Zero-length bones, a target on the shoulder and a pole along the arm all occur.
+        for i in 0..15 {
+            r[i] = (t.pick(3).to_f32() - 1.0) * (if i >= 9 && i < 12 { 10.0 } else { 0.5 })
+        }
+        let a: f32 = dist(r[3] - r[0], r[4] - r[1], r[5] - r[2])
+        let b: f32 = dist(r[6] - r[3], r[7] - r[4], r[8] - r[5])
+        place_elbow(mut r)
+        let far: f32 = dist(r[9] - r[0], r[10] - r[1], r[11] - r[2])
+        if rt.sometimes("too far", a > 0.0 && b > 0.0 && far > a + b) {
+            // Elbow on the way to the target, one upper arm out.
+            let k: f32 = a / far
+            let bent: f32 = dist(r[15] - r[0] - (r[9] - r[0]) * k, r[16] - r[1] - (r[10] - r[1]) * k, r[17] - r[2] - (r[11] - r[2]) * k)
+            return bent < 0.1 && std.f32.abs(dist(r[15] - r[0], r[16] - r[1], r[17] - r[2]) - a) < 0.01
+        }
+        anim_finite(r)
+    }
+    rt.assert_all()
+}
+
+test "the menu camera circles the map and looks at the middle" {
+    let s: Vec<f32> = anim_world()
+    let c: Vec<f32> = Vec.filled(17, 0.0)
+    c[16] = 123.0
+    verify.property(seed: 36, trials: 100) { mut t =>
+        pose_camera(mut c, s, 0, 0, anim_f(mut t, -1000, 1000), 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+        c[11] == 1.0 && c[2] == 60.0 && c[6] == 15.0 && std.f32.abs(dist(c[5], 0.0, c[7]) - 30.0) < 0.01 && c[16] == 123.0
+    }
+}
+
+test "out of a royale the camera follows someone still standing" {
+    let s: Vec<f32> = anim_world()
+    s[15] = 2.0
+    s[32 + 5] = 0.0
+    let w: u64 = 32 + 5 * 32
+    s[w] = 4.0
+    s[w + 5] = 10.0
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    pose_camera(mut c, s, 0, 1, 0.0, 1.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    assert near(c[5], 4.0) && near(c[6], 2.6) && near(c[7], 3.5) && c[2] == 74.0 && c[11] == 0.0
+    // Nobody left: stay with your own body.
+    s[w + 5] = 0.0
+    pose_camera(mut c, s, 0, 1, 0.0, 1.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    assert c[5] == 0.0 && c[10] == 0.5
+}
+
+test "each shot kicks once, by weapon, and a new match does not kick" {
+    let s: Vec<f32> = anim_world()
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    c[3] = -1000.0
+    s[32 + 13] = 5000.0
+    for _ in 0..3 {
+        pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    }
+    assert near(c[4], 0.06)
+    // An online correction of a tick is not a new shot.
+    s[32 + 13] = 5001.0
+    pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    assert near(c[4], 0.06)
+    s[32 + 7] = 1.0
+    s[32 + 13] = 5020.0
+    pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    assert near(c[4], 0.082)
+    s[32 + 13] = -1000.0
+    pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    assert near(c[4], 0.082) && c[3] == -1000.0
+    s[32 + 13] = 30.0
+    pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+    assert near(c[4], 0.104)
+}
+
+test "eye height, field of view and roll follow what the soldier is doing" {
+    let s: Vec<f32> = anim_world()
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    // stance, speed, zoomed, weapon, alive -> eye, fov, roll
+    let rows: [f32; 48] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.62, 74.0, 0.0, 0.0, 7.0, 0.0, 0.0, 1.0, 1.62, 82.0, 0.0, 2.0, 7.0, 0.0, 0.0, 1.0, 1.05, 82.0, 0.07, 1.0, 0.0, 1.0, 0.0, 1.0, 1.05, 28.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.62, 55.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 74.0, 0.5]
+    for i in 0..6 {
+        s[32 + 18] = rows[i * 8]
+        s[32 + 19] = rows[i * 8 + 1]
+        s[32 + 7] = rows[i * 8 + 3]
+        s[32 + 5] = rows[i * 8 + 4] * 100.0
+        for _ in 0..80 {
+            pose_camera(mut c, s, 0, 1, 0.0, 0.3, 0.2, 0.016, rows[i * 8 + 2].to_u32(), 0.0, 0.0, 0.0)
+        }
+        assert near(c[0], rows[i * 8 + 5]) && near(c[2], rows[i * 8 + 6]) && near(c[10], rows[i * 8 + 7]) && c[9] == 0.3
+    }
+}
+
+// The stride wraps at 4 pi; the head bob and the weapon's sway must not jump there.
+test "a long run never makes the view jump where the stride wraps" {
+    let s: Vec<f32> = anim_world()
+    s[32 + 19] = 7.0
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    c[0] = 1.62
+    let wraps: u64 = 0
+    let height: f32 = 1.62
+    let stride: f32 = 0.0
+    for i in 0..3000 {
+        pose_camera(mut c, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+        if c[1] < stride {
+            wraps += 1
+        }
+        stride = c[1]
+        assert c[1] >= 0.0 && c[1] < 2.0 * std.f32.TAU + 0.001
+        assert i == 0 || std.f32.abs(c[6] - height) < 0.01
+        height = c[6]
+    }
+    assert wraps > 50
+}
+
+test "a quake shakes the view in proportion and none means still" {
+    let s: Vec<f32> = anim_world()
+    let c: Vec<f32> = Vec.filled(16, 0.0)
+    pose_camera(mut c, s, 0, 1, 0.0, 1.0, 0.5, 0.016, 0, 1.0, 0.5, -0.5)
+    assert near(c[8], 0.54) && near(c[9], 0.96)
+}
+
+test "no pose function allocates" {
+    let s: Vec<f32> = anim_world()
+    let p: Vec<f32> = Vec.filled(32, 0.0)
+    let r: Vec<f32> = Vec.filled(18, 1.0)
+    s[32 + 11] = 60.0
+    let before: u64 = std.perf.heap_allocs()
+    for _ in 0..100 {
+        pose_soldier(mut p, s, 0, 0.016)
+        pose_view(mut p, s, 0, 0.0, 0.0, 0.0, 0.016, 0, 1)
+        pose_camera(mut p, s, 0, 1, 0.0, 0.0, 0.0, 0.016, 0, 0.0, 0.0, 0.0)
+        place_elbow(mut r)
+    }
+    assert std.perf.heap_allocs() == before
+}

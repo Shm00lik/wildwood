@@ -1,0 +1,264 @@
+namespace shooter
+
+// Which menu screen shows, what it says, and moving around it with a gamepad.
+
+fn hud_label(flags: u32, mode: u32, size: u32, time: u32, i: u64) -> str fails { std.Malformed } {
+    let text: Vec<u8> = Vec.filled(256, 0)
+    let n: u32 = menu_text(flags, mode, size, time, mut text)
+    let all: str = std.text.from_utf8_slice(text[0..n.to_u64()])?
+    let parts = all.split("\u{1f}")
+    parts[i].clone()
+}
+
+test "hud: each screen shows its own parts" {
+    // Flags: 1 playing, 2 paused, 4 room code, 8 hosting.
+    // Parts: 1 menu, 2 paused buttons, 4 home, 8 lobby, 16 rules, 32 start, 64 switch team.
+    // First visit: menu, home, rules.
+    assert hud_menu_shown(0, 0) == 1 + 4 + 16 + 64
+    // Royale and free-for-all have no teams to switch.
+    assert hud_menu_shown(0, 2) == 1 + 4 + 16
+    assert hud_menu_shown(0, 3) == 1 + 4 + 16
+    // Guest in a lobby: no rules, no start.
+    assert hud_menu_shown(4, 1) == 1 + 8 + 64
+    // Host in a lobby.
+    assert hud_menu_shown(12, 1) == 1 + 8 + 16 + 32 + 64
+    // In a match nothing but the hidden pause buttons.
+    assert hud_menu_shown(1, 0) == 2 + 64
+    // Paused.
+    assert hud_menu_shown(3, 2) == 1 + 2
+    assert hud_menu_shown(15, 0) == 1 + 2 + 32 + 64
+}
+
+test "hud: button labels and the status line" {
+    assert hud_label(0, 0, 4, 8, 0)? == "Mode: Team Deathmatch"
+    assert hud_label(0, 1, 4, 8, 0)? == "Mode: Moving Zone"
+    assert hud_label(0, 2, 4, 8, 0)? == "Mode: Battle Royale"
+    assert hud_label(0, 3, 4, 8, 0)? == "Mode: Free For All"
+    assert hud_label(0, 1, 4, 8, 1)? == "Teams: 4 v 4"
+    assert hud_label(0, 3, 4, 8, 1)? == "Soldiers: 8"
+    assert hud_label(0, 0, 4, 12, 2)? == "Time: 12 min"
+    assert hud_label(0, 0, 4, 0, 2)? == "Time: endless"
+    assert hud_label(0, 2, 4, 12, 2)? == "Last one standing"
+    assert hud_label(0, 0, 4, 8, 3)? == "Pick a mode"
+    assert hud_label(4, 0, 4, 8, 3)? == "Waiting for the host"
+    assert hud_label(12, 0, 4, 8, 3)? == "Share the code or the link, then start"
+    assert hud_label(13, 0, 4, 8, 3)? == "Paused"
+}
+
+test "hud: labels stop at the end of a short buffer" {
+    let text: Vec<u8> = Vec.filled(4, 0)
+    assert hud_menu_text(0, 0, 4, 8, mut text) == 4
+    assert text[3] == 101
+}
+
+test "hud: every rules button cycles through all its choices and back" {
+    let cycles: Vec<(u32, Vec<u32>)> = [(0, [0, 1, 2, 3]), (1, [2, 3, 4, 5, 6]), (2, [4, 8, 12, 0])]
+    for cycle in cycles {
+        let value: u32 = cycle.1[0]
+        for i in 1..=cycle.1.len() {
+            value = hud_next(cycle.0, value)
+            assert value == cycle.1[i % cycle.1.len()]
+        }
+    }
+}
+
+test "hud: pad acts on a press, never on a held button" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a fresh press acts")
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let down: u32 = t.pick(65536).to_u32()
+        let playing: u32 = t.pick(2).to_u32()
+        let paused: u32 = t.pick(2).to_u32()
+        let out: Vec<f64> = Vec.filled(3, 7.0)
+        pad_menu(down, 0, playing, paused, 4, 1, 0, mut out)
+        let _ = reach.sometimes("a fresh press acts", out[0] == 1.0 || out[1] >= 0.0 || out[2] >= 0.0)
+        pad_menu(down, down, playing, paused, 4, 1, 0, mut out)
+        out[0] == 0.0 && out[1] == -1.0 && out[2] == -1.0
+    }
+    reach.assert_all()
+}
+
+test "hud: the menu button pauses only in a match, and A presses the main button" {
+    let out: Vec<f64> = Vec.filled(3, 0.0)
+    hud_pad(512, 0, 0, 0, 3, -1, -1, mut out)
+    assert out[0] == 0.0
+    // In an unpaused match the other buttons belong to the soldier.
+    hud_pad(65535 - 512, 0, 1, 0, 3, 0, 0, mut out)
+    assert out[0] == 0.0 && out[1] == -1.0 && out[2] == -1.0
+    // Paused: the menu listens again.
+    hud_pad(1, 0, 1, 1, 3, 2, 0, mut out)
+    assert out[2] == 2.0
+    hud_pad(1, 0, 0, 0, 3, -1, -1, mut out)
+    assert out[2] == 0.0
+    // No buttons on screen yet.
+    hud_pad(65535, 0, 0, 0, 0, -1, -1, mut out)
+    assert out[0] == 0.0 && out[1] == -1.0 && out[2] == -1.0
+}
+
+// D-pad focus as a state machine: the model says where each press should land, and `conform` drives
+// hud_pad through every state and press to compare.
+@derive(Copy) struct HudFocus { count: u32 }
+
+impl verify.Model<i32, u32> for HudFocus {
+    fn init(m: HudFocus, mut out: Vec<i32>) {
+        out.clear()
+        out.push(-1)
+    }
+
+    // The d-pad: 12 up, 13 down, 14 left, 15 right.
+    fn actions(m: HudFocus, s: i32, mut out: Vec<u32>) {
+        out.clear()
+        for button in 12..16u32 {
+            out.push(button)
+        }
+    }
+
+    fn step(m: HudFocus, s: i32, a: u32) -> Option<i32> {
+        let n: i32 = m.count.to_i32()
+        if s < 0 {
+            .Some(0)
+        } else if a == 13 || a == 15 {
+            .Some(if s == n - 1 { 0 } else { s + 1 })
+        } else {
+            .Some(if s == 0 { n - 1 } else { s - 1 })
+        }
+    }
+}
+
+impl verify.Named<u32> for HudFocus {
+    fn action_name(m: HudFocus, a: u32) -> str {
+        "press $a"
+    }
+}
+
+struct HudMenu { count: u32, at: i32 }
+
+impl verify.Sut<i32, u32> for HudMenu {
+    fn reset(mut sut: HudMenu) {
+        sut.at = -1
+    }
+
+    fn apply(mut sut: HudMenu, a: u32) fails { verify.Refused } {
+        let out: Vec<f64> = Vec.filled(3, 0.0)
+        pad_menu(1u32 << a, 0, 0, 0, sut.count, sut.at, -1, mut out)
+        if out[1] >= 0.0 {
+            sut.at = out[1].to_i64().to_i32()
+        }
+    }
+
+    fn observe(sut: HudMenu) -> i32 {
+        sut.at
+    }
+}
+
+test "hud: d-pad focus wraps around a menu of any size" {
+    for count in 1..9u32 {
+        let sp = verify.spec(HudFocus { count })
+        let g = sp.explore(.{ name: "focus", max_states: .None, max_depth: .None, deadlock: true })
+        let menu = HudMenu { count, at: -1 }
+        sp.conform(g, mut menu, .{ name: "focus", mode: .FirstFailure })
+    }
+}
+
+// The menu screens as template.html drives them, explored exhaustively: whatever is on screen,
+// there is a button that leads on.
+@derive(Copy, Eq, Hash, Show) struct HudScreen { playing: bool, paused: bool, code: bool, hosting: bool, mode: u32 }
+
+@derive(Copy, Eq, Show) enum HudClick { Play, OpenRoom, JoinRoom, Start, Pause, Resume, Quit, Leave, NextMode }
+
+fn HudScreen.flags(s: HudScreen) -> u32 {
+    (if s.playing { 1u32 } else { 0 }) + (if s.paused { 2u32 } else { 0 }) + (if s.code { 4u32 } else { 0 }) + (if s.hosting { 8u32 } else { 0 })
+}
+
+// A click is possible only while the part holding its button is shown.
+fn HudScreen.offers(s: HudScreen, click: HudClick) -> bool {
+    let shown: u32 = menu_shown(s.flags(), s.mode)
+    let menu: bool = shown & 1 != 0
+    match click {
+        .Play => menu && shown & 4 != 0,
+        .OpenRoom => menu && shown & 4 != 0,
+        .JoinRoom => menu && shown & 4 != 0,
+        .Start => menu && shown & 8 != 0 && shown & 32 != 0,
+        .Pause => s.playing && !s.paused,
+        .Resume => menu && shown & 2 != 0,
+        .Quit => menu && shown & 2 != 0,
+        .Leave => menu && shown & 8 != 0,
+        .NextMode => menu && shown & 16 != 0,
+    }
+}
+
+@derive(Copy) struct HudScreens { unused: u32 }
+
+impl verify.Model<HudScreen, HudClick> for HudScreens {
+    fn init(m: HudScreens, mut out: Vec<HudScreen>) {
+        out.clear()
+        out.push(HudScreen { playing: false, paused: false, code: false, hosting: false, mode: 0 })
+    }
+
+    fn actions(m: HudScreens, s: HudScreen, mut out: Vec<HudClick>) {
+        out.clear()
+        let all: Vec<HudClick> = [.Play, .OpenRoom, .JoinRoom, .Start, .Pause, .Resume, .Quit, .Leave, .NextMode]
+        for click in all {
+            if s.offers(click) {
+                out.push(click)
+            }
+        }
+    }
+
+    fn step(m: HudScreens, s: HudScreen, a: HudClick) -> Option<HudScreen> {
+        let next: HudScreen = s
+        match a {
+            .Play => {
+                next.playing = true
+            }
+            .OpenRoom => {
+                next.code = true
+                next.hosting = true
+            }
+            .JoinRoom => {
+                next.code = true
+            }
+            .Start => {
+                next.playing = true
+                next.paused = false
+            }
+            .Pause => {
+                next.paused = true
+            }
+            .Resume => {
+                next.paused = false
+            }
+            // Leaving a room reloads the page; otherwise back to the home screen.
+            .Quit | .Leave => {
+                next = HudScreen { playing: false, paused: false, code: false, hosting: false, mode: s.mode }
+            }
+            .NextMode => {
+                next.mode = next_choice(0, s.mode)
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: HudScreens, s: HudScreen, mut broken: Vec<verify.FailureId>) {
+        let shown: u32 = menu_shown(s.flags(), s.mode)
+        let menu: bool = shown & 1 != 0
+        // The menu covers the game exactly when not in unpaused play.
+        if menu != (!s.playing || s.paused) {
+            broken.push(verify.FailureId.invariant("menu covers", .Custom("broken")))
+        }
+        // Exactly one of paused buttons, home and lobby while the menu is up.
+        let pages: u32 = (shown >> 1 & 1) + (shown >> 2 & 1) + (shown >> 3 & 1)
+        if menu && pages != 1 {
+            broken.push(verify.FailureId.invariant("one page", .Custom("broken")))
+        }
+        // Rules can't change during a match.
+        if s.playing && shown & 16 != 0 {
+            broken.push(verify.FailureId.invariant("rules in match", .Custom("broken")))
+        }
+    }
+}
+
+test "hud: every reachable menu screen has one page and a way on" {
+    let sp = verify.spec(HudScreens { unused: 0 })
+    let _g = sp.explore(.{ name: "screens", max_states: .None, max_depth: .None, deadlock: true })
+}

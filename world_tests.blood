@@ -63,3 +63,472 @@ test "distant cells thin out and vanish" {
     assert out[0] == 1 && out[1] == 100
     assert out[2] == 0 && out[3] == 50
 }
+
+fn world_forest(seed: u32, mode: u32, ticks: u32, size: u32) -> Vec<f32> {
+    let s: Vec<f32> = Vec.filled(T0 + SIDE * SIDE, 0.0)
+    new_match(mut s, seed, ticks, mode, size)
+    s
+}
+
+fn world_same_land(a: [f32], b: [f32]) -> bool {
+    if a[5] != b[5] {
+        return false
+    }
+    for i in P0..P0 + a[5].to_u64() * 5 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    for i in T0..T0 + SIDE * SIDE {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "the seed alone decides the forest: mode, length, squad size and old buffer contents do not" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "other mode")
+    rt.expect(.Sometimes, "seed past 60000")
+    verify.property(seed: 11, trials: 12) { mut t =>
+        let seed: u32 = t.draw<u32>()
+        let mode: u32 = t.pick(4).to_u32()
+        let _ = rt.sometimes("other mode", mode != 0)
+        let _ = rt.sometimes("seed past 60000", seed > 60000)
+        let first: Vec<f32> = world_forest(seed, 0, 3600, 4)
+        // A buffer that already held another match, as the page reuses one.
+        let second: Vec<f32> = world_forest(seed + 1, 2, 0, 6)
+        new_match(mut second, seed, t.pick(20000).to_u32(), mode, 1 + t.pick(6).to_u32())
+        // The rematch after the final whistle only keeps the seed from the header.
+        let again: Vec<f32> = world_forest(first[23].to_u32(), mode, 60, 2)
+        world_same_land(first, second) && world_same_land(first, again)
+    }
+    rt.assert_all()
+}
+
+test "every forest has trunks, stays on the map and keeps its props out of the stream" {
+    verify.property(seed: 12, trials: 40) { mut t =>
+        let s: Vec<f32> = world_forest(t.draw<u32>(), t.pick(4).to_u32(), 3600, 6)
+        let ok: bool = s[5] <= PROPS.to_f32() && world_trunks(s).len() > 10
+        for i in 0..s[5].to_u64() {
+            let p: u64 = P0 + i * 5
+            ok = ok && std.f32.abs(s[p]) <= 48.0 && std.f32.abs(s[p + 1]) <= 48.0 && s[p + 4] >= 0.0 && s[p + 4] <= 6.0
+            ok = ok && std.f32.abs(s[p + 1] - stream_z(s[p])) >= 2.8
+        }
+        ok
+    }
+}
+
+test "world_ground is the ground the match simulates, and stays finite however far out" {
+    let s: Vec<f32> = world_forest(3, 0, 3600, 4)
+    verify.property(seed: 13, trials: 500) { mut t =>
+        let x: f64 = t.int_span(-6000, 6000).to_f64() / 100.0
+        let z: f64 = t.int_span(-6000, 6000).to_f64() / 100.0
+        std.f64.copysign(world_ground(s, x, z) - ground(s, x.to_f32(), z.to_f32()).to_f64(), 1.0) < 0.001
+    }
+    let far: [f64; 4] = [-1000000000000000000000000000000.0, -48.0, 48.0, 1000000000000000000000000000000.0]
+    for i in 0..4 {
+        for k in 0..4 {
+            let y: f64 = world_ground(s, far[i], far[k])
+            assert y >= -2.5 && y <= 12.0
+        }
+    }
+}
+
+test "the terrain mesh meets the simulated ground in the play area and its colours are colours" {
+    let s: Vec<f32> = world_forest(8, 0, 3600, 4)
+    let n: u64 = 193 * 193
+    let pos: Vec<f32> = Vec.filled(n * 3, 0.0)
+    for i in 0..n {
+        pos[i * 3] = (i % 193).to_f32() - 96.0
+        pos[i * 3 + 2] = (i / 193).to_f32() - 96.0
+    }
+    let color: Vec<f32> = Vec.filled(n * 3, -1.0)
+    let litter: Vec<f32> = Vec.filled(n, -1.0)
+    world_terrain(s, mut pos, mut color, mut litter)
+    for i in 0..n {
+        let x: f32 = pos[i * 3]
+        let z: f32 = pos[i * 3 + 2]
+        assert x == (i % 193).to_f32() - 96.0 && z == (i / 193).to_f32() - 96.0
+        assert std.f32.is_finite(pos[i * 3 + 1]) && pos[i * 3 + 1] > -2.5 && pos[i * 3 + 1] < 40.0
+        if std.f32.abs(x) <= 46.0 && std.f32.abs(z) <= 46.0 {
+            assert std.f32.abs(pos[i * 3 + 1] - ground(s, x, z)) < 0.001
+        }
+        for k in 0..3 {
+            assert color[i * 3 + k] > 0.0 && color[i * 3 + k] < 1.0
+        }
+        assert litter[i] >= 0.0 && litter[i] <= 1.0
+    }
+}
+
+test "props are listed as planted, sit on the ground and have sizes the page can draw" {
+    verify.property(seed: 14, trials: 8) { mut t =>
+        let s: Vec<f32> = world_forest(t.draw<u32>(), 0, 3600, 4)
+        let out: Vec<f64> = Vec.filled((s[5].to_u64() + 260) * 7, -999.0)
+        assert world_props(s, mut out).to_u64() == s[5].to_u64() + 260
+        let ok: bool = true
+        for i in 0..out.len() / 7 {
+            let o: u64 = i * 7
+            ok = ok && out[o] >= 0.0 && out[o] <= 6.0 && std.f64.copysign(out[o + 4], 1.0) < 700.0 && out[o + 5] >= 0.85 && out[o + 5] <= 1.5
+            if i < s[5].to_u64() {
+                let p: u64 = P0 + i * 5
+                ok = ok && out[o + 1] == s[p].to_f64() && out[o + 3] == s[p + 1].to_f64() && out[o + 6] == s[p + 2].to_f64()
+                ok = ok && out[o + 2] == world_ground(s, out[o + 1], out[o + 3]) - 0.08
+            }
+        }
+        ok
+    }
+}
+
+// They have no block radius: one inside the square you can walk would be a ghost tree.
+test "the wall of extra trees stands wholly past the play area" {
+    let s: Vec<f32> = world_forest(4, 0, 3600, 4)
+    let out: Vec<f64> = Vec.filled((s[5].to_u64() + 260) * 7, -999.0)
+    let _ = world_props(s, mut out)
+    for i in s[5].to_u64()..out.len() / 7 {
+        let x: f64 = out[i * 7 + 1]
+        let z: f64 = out[i * 7 + 3]
+        assert std.f64.max(std.f64.copysign(x, 1.0), std.f64.copysign(z, 1.0)) > 46.5
+    }
+}
+
+test "plants stand on dry ground inside the map with colours in range, the same for everyone" {
+    let s: Vec<f32> = world_forest(9, 0, 3600, 4)
+    verify.property(seed: 15, trials: 10) { mut t =>
+        let start: f64 = (1 + t.pick(2147483646)).to_f64()
+        let around: u32 = t.pick(2).to_u32()
+        let one: Vec<f64> = [start]
+        let two: Vec<f64> = [start]
+        let a: Vec<f64> = Vec.filled(200 * 8, -999.0)
+        let b: Vec<f64> = Vec.filled(200 * 8, -999.0)
+        world_spots(s, mut one, around, mut a)
+        world_spots(s, mut two, around, mut b)
+        let ok: bool = one[0] == two[0]
+        for i in 0..200 {
+            let o: u64 = i * 8
+            ok = ok && std.f64.copysign(a[o], 1.0) <= 50.0 && std.f64.copysign(a[o + 2], 1.0) <= 50.0
+            ok = ok && a[o + 1] >= -0.88 && a[o + 3] >= 0.0 && a[o + 3] < 6.28 && a[o + 4] >= 0.7 && a[o + 4] < 1.4
+            for k in 5..8 {
+                ok = ok && a[o + k] >= 0.0 && a[o + k] <= 1.0
+            }
+            for k in 0..8 {
+                ok = ok && a[o + k] == b[o + k]
+            }
+        }
+        world_fill_colors(mut one, mut a)
+        for i in 0..200 {
+            for k in 0..8 {
+                ok = ok && (if k < 5 { a[i * 8 + k] == b[i * 8 + k] } else { a[i * 8 + k] >= 0.0 && a[i * 8 + k] <= 0.5 })
+            }
+        }
+        ok
+    }
+}
+
+test "grey has no hue and full lightness is white" {
+    let out: Vec<f64> = Vec.filled(6, 9.0)
+    world_hsl(mut out, 0, 0.7, 0.0, 0.4)
+    world_hsl(mut out, 3, 0.1, 1.0, 1.0)
+    for k in 0..3 {
+        assert world_near(out[k], 0.4) && world_near(out[3 + k], 1.0)
+    }
+}
+
+// order must be a permutation, grouped by cell, and every matrix must belong to its spot.
+test "random spots are each drawn exactly once, in one cell, with their own matrix" {
+    verify.property(seed: 16, trials: 100) { mut t =>
+        let n: u64 = t.pick(40)
+        let spots: Vec<f64> = []
+        for _ in 0..n {
+            spots.push(t.int_span(-480, 480).to_f64() / 10.0)
+            spots.push(t.pick(50).to_f64() / 10.0)
+            spots.push(t.int_span(-480, 480).to_f64() / 10.0)
+            spots.push(t.pick(628).to_f64() / 100.0)
+            spots.push(0.5 + t.pick(100).to_f64() / 100.0)
+        }
+        let size: f64 = (1 + t.pick(64)).to_f64()
+        let mats: Vec<f32> = Vec.filled(n * 16 + 1, 5.0)
+        let order: Vec<u32> = Vec.filled(n + 1, 777)
+        let counts: Vec<u32> = Vec.filled(n + 1, 777)
+        let cells: u64 = world_instances(spots, size, mut mats, mut order, mut counts).to_u64()
+        let ok: bool = cells <= n && order[n] == 777 && counts[cells] == 777 && mats[n * 16] == 5.0
+        let seen: Vec<bool> = Vec.filled(n, false)
+        let j: u64 = 0
+        for c in 0..cells {
+            let first: u64 = order[j].to_u64()
+            for _ in 0..counts[c].to_u64() {
+                let i: u64 = order[j].to_u64()
+                ok = ok && !seen[i]
+                seen[i] = true
+                ok = ok && std.f64.floor(spots[i * 5] / size) == std.f64.floor(spots[first * 5] / size)
+                ok = ok && std.f64.floor(spots[i * 5 + 2] / size) == std.f64.floor(spots[first * 5 + 2] / size)
+                ok = ok && mats[j * 16 + 12] == spots[i * 5].to_f32() && mats[j * 16 + 13] == spots[i * 5 + 1].to_f32() && mats[j * 16 + 14] == spots[i * 5 + 2].to_f32()
+                ok = ok && mats[j * 16 + 5] == spots[i * 5 + 4].to_f32() && mats[j * 16 + 15] == 1.0 && mats[j * 16 + 3] == 0.0
+                j += 1
+            }
+        }
+        ok && j == n
+    }
+}
+
+test "leaf thinning keeps the full set first and never writes past its quads" {
+    verify.property(seed: 17, trials: 100) { mut t =>
+        let w: u64 = 1 + t.pick(4)
+        let quads: u64 = t.pick(12)
+        let grown: u32 = t.pick(2).to_u32()
+        let a: Vec<f32> = []
+        for _ in 0..quads * 4 * w {
+            a.push(t.int_span(-1000, 1000).to_f32() / 100.0)
+        }
+        // The page gives twice the input.
+        let out: Vec<f32> = Vec.filled(a.len() * 2, -999.0)
+        let kept: u64 = world_thin(a, w.to_u32(), grown, mut out).to_u64()
+        let ok: bool = kept == (quads + 3) / 4 + (quads + 2) / 4
+        for i in 0..out.len() {
+            if i < a.len() {
+                ok = ok && out[i] == a[i]
+            } else if i >= (quads + kept) * 4 * w {
+                ok = ok && out[i] == -999.0
+            } else {
+                ok = ok && std.f32.is_finite(out[i]) && std.f32.abs(out[i]) < 30.0
+            }
+        }
+        let index: Vec<u32> = Vec.filled(kept * 6, 0)
+        world_thin_index(quads.to_u32(), mut index)
+        for i in 0..index.len() {
+            ok = ok && index[i].to_u64() >= quads * 4 && index[i].to_u64() < (quads + kept) * 4
+        }
+        ok
+    }
+}
+
+test "a grass tuft is seven upright blades inside the page's buffers" {
+    let pos: Vec<f32> = Vec.filled(64, 9.0)
+    let shade: Vec<f32> = Vec.filled(64, 9.0)
+    let normal: Vec<f32> = Vec.filled(64, 9.0)
+    let index: Vec<u32> = Vec.filled(22, 99)
+    world_tuft(mut pos, mut shade, mut normal, mut index)
+    assert pos[63] == 9.0 && shade[63] == 9.0 && normal[63] == 9.0 && index[21] == 99
+    for v in 0..21 {
+        assert index[v] == v.to_u32()
+        assert pos[v * 3 + 1] >= 0.0 && pos[v * 3 + 1] <= 0.21
+        assert normal[v * 3] == 0.0 && normal[v * 3 + 1] == 1.0 && normal[v * 3 + 2] == 0.0
+    }
+}
+
+test "leaf alpha comes from the mask's red channel and nothing else changes" {
+    let px: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let mask: Vec<u8> = [200, 0, 0, 0, 9, 0, 0, 0]
+    world_alpha(mut px, mask)
+    assert px[0] == 1 && px[2] == 3 && px[3] == 200 && px[4] == 5 && px[7] == 9
+}
+
+test "twigs stay on the sheet and a sheet with no solid pixel averages to black" {
+    let rng: Vec<f64> = [11.0]
+    for fan in 0..2 {
+        let out: Vec<f64> = Vec.filled(70 * 5 + 1, -999.0)
+        world_spray_layout(mut rng, fan.to_u32(), mut out)
+        assert out[350] == -999.0
+        for i in 0..70 {
+            assert out[i * 5] >= 0.0 && out[i * 5] <= 512.0 && out[i * 5 + 1] >= 0.0 && out[i * 5 + 1] <= 512.0
+            assert std.f64.copysign(out[i * 5 + 2], 1.0) <= 1.45 && out[i * 5 + 3] > 0.0 && out[i * 5 + 4] >= 0.75 && out[i * 5 + 4] <= 1.35
+        }
+    }
+    let px: Vec<u8> = Vec.filled(1048576, 10)
+    let out: Vec<u8> = Vec.filled(1048576, 99)
+    world_spray_finish(px, mut out)
+    assert out[0] == 0 && out[3] == 10 && out[1048575] == 10
+}
+
+test "leather grain is opaque grey between 70 and 100 percent" {
+    let rng: Vec<f64> = [5.0]
+    let px: Vec<u8> = Vec.filled(64 * 64 * 4, 0)
+    world_grain(mut rng, mut px)
+    for i in 0..64 * 64 {
+        assert px[i * 4] >= 178 && px[i * 4] == px[i * 4 + 1] && px[i * 4] == px[i * 4 + 2] && px[i * 4 + 3] == 255
+    }
+}
+
+test "noise is audio: within one, not silent, and the generator never sticks" {
+    verify.property(seed: 18, trials: 40) { mut t =>
+        let rng: Vec<f64> = [(1 + t.pick(2147483646)).to_f64()]
+        let out: Vec<f32> = Vec.filled(2000, 9.0)
+        world_noise(mut rng, mut out)
+        let sum: f32 = 0.0
+        let loud: u64 = 0
+        for i in 0..out.len() {
+            if out[i] < -1.0 || out[i] > 1.0 {
+                return false
+            }
+            sum += out[i]
+            if std.f32.abs(out[i]) > 0.5 {
+                loud += 1
+            }
+        }
+        rng[0] >= 1.0 && rng[0] < 2147483647.0 && std.f32.abs(sum) < 200.0 && loud > 500
+    }
+}
+
+test "a shot gets quieter and duller with distance but never negative" {
+    let near: Vec<f64> = Vec.filled(4, 9.0)
+    let far: Vec<f64> = Vec.filled(4, 9.0)
+    verify.property(seed: 19, trials: 200) { mut t =>
+        let dx: f64 = t.int_span(-200, 200).to_f64()
+        let dz: f64 = t.int_span(-200, 200).to_f64()
+        world_shot(0, dx, dz, mut near)
+        world_shot(0, dx * 2.0, dz * 2.0, mut far)
+        far[0] <= near[0] && far[1] <= near[1] && far[0] > 0.0 && near[0] <= 0.4 && near[2] == 0.28 && near[3] == 9.0
+    }
+    world_shot(0, 100000000000000000000000000000000000000.0, 0.0, mut far)
+    assert far[0] >= 0.0 && far[1] >= 0.0
+}
+
+test "weather worsens steadily with the storm and asks for no more drops than there are" {
+    let calm: Vec<f64> = Vec.filled(11, -5.0)
+    let rough: Vec<f64> = Vec.filled(11, -5.0)
+    verify.property(seed: 20, trials: 200) { mut t =>
+        let a: f64 = t.pick(1001).to_f64() / 1000.0
+        let b: f64 = a + (1.0 - a) * t.pick(1001).to_f64() / 1000.0
+        world_weather(a, 5000.0, mut calm)
+        world_weather(b, 5000.0, mut rough)
+        let ok: bool = calm[10] == -5.0 && rough[1] >= calm[1] && rough[4] >= calm[4] && rough[8] >= calm[8] && rough[9] >= calm[9]
+        ok = ok && rough[5] <= calm[5] && rough[6] <= calm[6] && rough[7] <= calm[7]
+        ok && rough[9] <= DROPS.to_f64() && rough[5] > 0.0 && rough[6] > 0.0 && rough[7] > 0.0
+    }
+}
+
+test "drops fill their box and stay in it for any frame the page can ask for" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "wrapped")
+    verify.property(seed: 21, trials: 30) { mut t =>
+        let rng: Vec<f64> = [(1 + t.pick(2147483646)).to_f64()]
+        let drops: Vec<f64> = Vec.filled(90, -999.0)
+        world_drops(mut rng, mut drops)
+        let lines: Vec<f32> = Vec.filled(181, -999.0)
+        let ok: bool = true
+        for _ in 0..40 {
+            let was: f64 = drops[1]
+            // template.html caps a frame at 0.05 s.
+            world_rain(mut drops, t.pick(51).to_f64() / 1000.0, 10.0, 3.0, -4.0, mut lines)
+            let _ = rt.sometimes("wrapped", drops[1] > was)
+            for i in 0..30 {
+                ok = ok && std.f64.copysign(drops[i * 3], 1.0) <= 20.0 && drops[i * 3 + 1] >= 0.0 && drops[i * 3 + 1] <= 18.0
+                ok = ok && std.f32.abs(lines[i * 6 + 4] - lines[i * 6 + 1] - 0.55) < 0.001 && lines[i * 6 + 5] == lines[i * 6 + 2]
+            }
+        }
+        ok && lines[180] == -999.0
+    }
+    rt.assert_all()
+}
+
+test "birds leave the shot spot, climb and spread, thirty-six matrices and no more" {
+    let s: Vec<f32> = world_forest(2, 0, 3600, 4)
+    s[17] = 5.0
+    s[18] = -7.0
+    let a: Vec<f32> = Vec.filled(36 * 16, 0.0)
+    let b: Vec<f32> = Vec.filled(36 * 16, 0.0)
+    world_birds(s, 0.0, 1000.0, mut a)
+    world_birds(s, 6.0, 1000.0, mut b)
+    for i in 0..36 {
+        let o: u64 = i * 16
+        assert std.f32.abs(dist(a[o + 12] - 5.0, 0.0, a[o + 14] + 7.0) - 1.0) < 0.001
+        assert b[o + 13] > a[o + 13] + 15.0 && dist(b[o + 12] - 5.0, 0.0, b[o + 14] + 7.0) > 15.0
+        assert a[o + 15] == 1.0 && std.f32.is_finite(b[o + 5])
+    }
+}
+
+test "a tracer starts ahead of the shooter's chest, ends at the hit and fades out" {
+    let s: Vec<f32> = Vec.filled(416, 0.0)
+    let u: u64 = 32 + 3 * 32
+    s[u] = 1.0
+    s[u + 1] = 2.0
+    s[u + 2] = 3.0
+    s[u + 14] = 4.0
+    s[u + 15] = 5.0
+    s[u + 16] = 6.0
+    let out: Vec<f64> = Vec.filled(8, -5.0)
+    world_tracer(s, u.to_u32(), 0.0, mut out)
+    assert world_near(out[0], 1.0) && world_near(out[1], 3.35) && world_near(out[2], 2.2)
+    assert out[3] == 4.0 && out[4] == 5.0 && out[5] == 6.0 && out[6] == 1.0 && out[7] == -5.0
+    world_tracer(s, u.to_u32(), 4.0, mut out)
+    assert out[6] == 0.0
+}
+
+test "a grenade is shown in flight, bursts for 1.2 seconds and shakes only the near camera" {
+    let s: Vec<f32> = Vec.filled(576, 0.0)
+    s[0] = 1000.0
+    s[G0 + 6] = 50.0
+    s[G0 + GS + 8] = 1000.0
+    let out: Vec<f64> = Vec.filled(16 * 12 + 1, -5.0)
+    let quake: f64 = world_nades(s, 0.0, 0.0, 0.0, 1, mut out)
+    assert out[0] == 1.0 && out[4] == 0.0
+    assert out[12] == 0.0 && out[16] == 1.0 && out[23] == 1.0
+    assert quake == 1.0 && out[192] == -5.0
+    assert world_nades(s, 30.0, 0.0, 0.0, 1, mut out) == 0.0
+    // Not in the menu backdrop.
+    assert world_nades(s, 0.0, 0.0, 0.0, 0, mut out) == 0.0 && out[16] == 0.0
+    let last: f64 = 100.0
+    for age in 0..90 {
+        s[0] = (1000 + age).to_f32()
+        let q: f64 = world_nades(s, 0.0, 0.0, 0.0, 1, mut out)
+        assert out[16] == (if age < 72 { 1.0 } else { 0.0 })
+        assert q <= last && q >= 0.0
+        last = q
+        if age < 72 {
+            for k in 17..24 {
+                assert out[k] >= 0.0 && out[k] <= 90.0
+            }
+        }
+    }
+}
+
+test "debris is a fixed flattened cloud" {
+    let a: Vec<f32> = Vec.filled(360, 9.0)
+    world_debris(mut a)
+    for i in 0..360 {
+        assert std.f32.abs(a[i]) <= (if i % 3 == 1 { 0.8 } else { 1.0 })
+    }
+}
+
+test "level of detail never shows more than a cell holds and only thins with distance" {
+    verify.property(seed: 22, trials: 300) { mut t =>
+        let full: f64 = t.pick(5000).to_f64()
+        let cells: Vec<f64> = [0.0, 0.0, 0.0, t.pick(30).to_f64(), (1 + t.pick(60)).to_f64(), full]
+        let density: f64 = (3 + t.pick(8)).to_f64() / 10.0
+        let reach: f64 = (65 + t.pick(36)).to_f64() / 100.0
+        let x: f64 = t.pick(200).to_f64()
+        let near: Vec<u32> = Vec.filled(2, 7)
+        let far: Vec<u32> = Vec.filled(2, 7)
+        world_cull(cells, x, 0.0, 0.0, reach, density, mut near)
+        world_cull(cells, x + 10.0, 0.0, 0.0, reach, density, mut far)
+        let leaf_near: Vec<u8> = Vec.filled(1, 7)
+        let leaf_far: Vec<u8> = Vec.filled(1, 7)
+        world_far(cells.view_of()[0..4].to_vec(), x, 0.0, 0.0, reach, mut leaf_near)
+        world_far(cells.view_of()[0..4].to_vec(), x + 100.0, 0.0, 0.0, reach, mut leaf_far)
+        far[0] <= near[0] && far[1] <= near[1] && near[1].to_f64() <= full && leaf_far[0] >= leaf_near[0] && leaf_far[0] <= 1
+    }
+}
+
+test "nothing drawn every frame allocates" {
+    let s: Vec<f32> = world_forest(2, 0, 3600, 4)
+    let air: Vec<f64> = Vec.filled(10, 0.0)
+    let drops: Vec<f64> = Vec.filled(60, 1.0)
+    let lines: Vec<f32> = Vec.filled(120, 0.0)
+    let mats: Vec<f32> = Vec.filled(576, 0.0)
+    let burst: Vec<f64> = Vec.filled(192, 0.0)
+    let cull: Vec<u32> = Vec.filled(20, 0)
+    let far: Vec<u8> = Vec.filled(15, 0)
+    let before: u64 = std.perf.heap_allocs()
+    for _ in 0..10 {
+        world_weather(0.5, 10.0, mut air)
+        world_rain(mut drops, 0.016, 0.0, 0.0, 0.0, mut lines)
+        world_birds(s, 1.0, 10.0, mut mats)
+        let _ = world_nades(s, 0.0, 0.0, 0.0, 1, mut burst)
+        world_tracer(s, 32, 1.0, mut air)
+        world_shot(0, 1.0, 1.0, mut air)
+        world_cull(drops, 0.0, 0.0, 0.0, 1.0, 1.0, mut cull)
+        world_far(drops, 0.0, 0.0, 0.0, 1.0, mut far)
+    }
+    assert std.perf.heap_allocs() == before
+}

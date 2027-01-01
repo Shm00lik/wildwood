@@ -1,0 +1,330 @@
+namespace shooter
+
+// Weapons, damage, line of sight, grenades, healing, death and respawn.
+
+test "a rifle body hit takes 62, the second one kills" {
+    let a: SimArena = sim_duel(10.0)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) == 38.0
+    assert a.at(0, 8) == 4.0
+    // Both sides remember the hit.
+    assert a.at(0, 30) > 0.0 && a.at(6, 31) > 0.0
+    assert a.at(6, 27) > 0.0 && a.at(6, 26) == 10.0
+    a.ticks(54)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) == 0.0
+    assert a.at(0, 20) == 1.0 && a.at(6, 21) == 1.0
+    assert a.s[3] == 1.0 && a.s[4] == 0.0
+    // The marker goes negative for a kill.
+    assert a.at(0, 30) < 0.0
+}
+
+test "a pistol body hit takes 22" {
+    let a: SimArena = sim_duel(10.0)
+    a.put(0, 7, 1.0)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) == 78.0
+    assert a.at(0, 9) == 11.0 && a.at(0, 8) == 5.0
+}
+
+test "headshots do two and a half times the damage" {
+    let a: SimArena = sim_duel(10.0)
+    a.aim_at(0, 6, 1.7)
+    a.put(0, 7, 1.0)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) == 45.0
+    let b: SimArena = sim_duel(10.0)
+    b.aim_at(0, 6, 1.7)
+    b.tap(0, SIM_IN_FIRE)
+    assert b.at(6, 5) == 0.0
+}
+
+test "shots wide, over the head or past 90 m miss" {
+    let a: SimArena = sim_duel(10.0)
+    a.aim_at(0, 6, 2.2)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) == 100.0
+    let b: SimArena = sim_duel(10.0)
+    b.put(6, 0, 0.8)
+    b.tap(0, SIM_IN_FIRE)
+    assert b.at(6, 5) == 100.0
+    // Backwards.
+    let c: SimArena = sim_duel(10.0)
+    c.hold(0, SIM_IN_YAW, PI)
+    c.tap(0, SIM_IN_FIRE)
+    assert c.at(6, 5) == 100.0
+    for (d, health) in [(35.0f32, 38.0f32), (95.0, 100.0)] {
+        let far: SimArena = sim_arena(0)
+        far.place(0, -45.0, -45.0, true)
+        far.place(6, -45.0 + d * 0.70710677, -45.0 + d * 0.70710677, true)
+        if d > 90.0 {
+            far.place(6, 23.0, 23.0, false)
+            far.humans = 1
+        }
+        far.hold(0, SIM_IN_AIM, 1.0)
+        far.aim_at(0, 6, 1.0)
+        far.put(0, 3, far.input[SIM_IN_YAW])
+        far.put(0, 4, far.input[SIM_IN_PITCH])
+        shoot(mut far.s, 0, 0.0, true)
+        assert far.at(6, 5) == health
+    }
+}
+
+test "only the nearest enemy on the line is hit, and teammates are passed through" {
+    let a: SimArena = sim_duel(20.0)
+    a.place(7, 0.0, 0.0, true)
+    a.place(1, 0.0, 5.0, true)
+    a.aim_at(0, 6, 1.0)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(1, 5) == 100.0
+    assert a.at(6, 5) == 100.0
+    assert a.at(7, 5) == 38.0
+}
+
+test "a crouched soldier ducks under a level shot" {
+    let a: SimArena = sim_duel(10.0)
+    a.put(0, 7, 1.0)
+    a.hold(0, SIM_IN_PITCH, 0.0)
+    a.hold(6, SIM_IN_CROUCH, 1.0)
+    // Soldier 0 moves first, so give the crouch a tick.
+    a.ticks(1)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) == 100.0
+    a.hold(6, SIM_IN_CROUCH, 0.0)
+    a.ticks(20)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(6, 5) < 100.0
+}
+
+test "cover blocks a shot: trunk, boulder and a ridge of earth" {
+    for (kind, height, radius) in [(0.0f32, 11.0f32, 0.38f32), (3.0, 2.0, 1.5)] {
+        let a: SimArena = sim_duel(20.0)
+        a.prop(0.0, 0.0, radius, height, kind)
+        a.tap(0, SIM_IN_FIRE)
+        assert a.at(6, 5) == 100.0
+        // The tracer ends at the cover, not at the target.
+        assert a.at(0, 16) > -1.0
+    }
+    let b: SimArena = sim_duel(20.0)
+    b.ridge(0.0, 3.0)
+    b.tap(0, SIM_IN_FIRE)
+    assert b.at(6, 5) == 100.0
+}
+
+test "bushes, ferns and low rocks do not stop a bullet" {
+    for (kind, height) in [(4.0f32, 3.0f32), (5.0, 3.0), (3.0, 0.5)] {
+        let a: SimArena = sim_duel(20.0)
+        a.prop(0.0, 0.0, 1.0, height, kind)
+        a.tap(0, SIM_IN_FIRE)
+        assert a.at(6, 5) == 38.0
+    }
+}
+
+test "holding fire: the rifle fires every 55 ticks, then reloads by itself" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.hold(0, SIM_IN_FIRE, 1.0)
+    let shots: Vec<u64> = []
+    for t in 1..=450 {
+        a.ticks(1)
+        if a.at(0, 13) == t.to_f32() {
+            shots.push(t)
+        }
+    }
+    assert shots.len() >= 6
+    for i in 1..5 {
+        assert shots[i] - shots[i - 1] == 55
+    }
+    // Empty after the fifth shot, 140 ticks of reload before the sixth.
+    assert shots[5] - shots[4] == 141
+}
+
+test "the pistol needs a fresh pull for every shot and cools down for 11 ticks" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.put(0, 7, 1.0)
+    a.hold(0, SIM_IN_FIRE, 1.0)
+    a.ticks(100)
+    assert a.at(0, 9) == 11.0
+    a.hold(0, SIM_IN_FIRE, 0.0)
+    a.ticks(1)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(0, 9) == 10.0
+    // Pulled again too soon.
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(0, 9) == 10.0
+    for _ in 0..10 {
+        a.ticks(12)
+        a.tap(0, SIM_IN_FIRE)
+    }
+    assert a.at(0, 9) == 0.0
+    a.ticks(71)
+    assert a.at(0, 9) == 12.0
+}
+
+test "reload takes 140 ticks for the rifle, 70 for the pistol, and only when not full" {
+    for (weapon, ammo, full, time) in [(0.0f32, 8u64, 5.0f32, 140u64), (1.0, 9, 12.0, 70)] {
+        let a: SimArena = sim_arena(0)
+        a.place(0, 0.0, 10.0, true)
+        a.put(0, 7, weapon)
+        a.tap(0, SIM_IN_RELOAD)
+        assert a.at(0, 11) == 0.0
+        a.put(0, ammo, 1.0)
+        a.tap(0, SIM_IN_RELOAD)
+        a.ticks(time - 3)
+        assert a.at(0, ammo) == 1.0
+        // No shooting while reloading.
+        a.tap(0, SIM_IN_FIRE)
+        assert a.at(0, ammo) == full
+    }
+}
+
+test "swapping happens once per press, cancels a reload and delays the next shot" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.put(0, 8, 2.0)
+    a.tap(0, SIM_IN_RELOAD)
+    assert a.at(0, 11) > 0.0
+    a.hold(0, SIM_IN_SWAP, 1.0)
+    a.ticks(10)
+    assert a.at(0, 7) == 1.0 && a.at(0, 11) == 0.0
+    a.hold(0, SIM_IN_SWAP, 0.0)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(0, 9) == 12.0
+    a.ticks(20)
+    a.tap(0, SIM_IN_FIRE)
+    assert a.at(0, 9) == 11.0
+    a.tap(0, SIM_IN_SWAP)
+    assert a.at(0, 7) == 0.0 && a.at(0, 8) == 2.0
+}
+
+test "a grenade is thrown once per press and you carry two" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.hold(0, SIM_IN_NADE, 1.0)
+    a.ticks(10)
+    assert a.at(0, 24) == 1.0 && a.s[G0 + 6] > 0.0 && a.s[G0 + GS + 6] == 0.0
+    a.hold(0, SIM_IN_NADE, 0.0)
+    a.ticks(1)
+    a.tap(0, SIM_IN_NADE)
+    assert a.at(0, 24) == 0.0 && a.s[G0 + GS + 6] > 0.0
+    a.tap(0, SIM_IN_NADE)
+    assert a.s[G0 + 2 * GS + 6] == 0.0
+}
+
+test "a grenade flies, bounces and bursts after 150 ticks" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.tap(0, SIM_IN_NADE)
+    let low: f32 = 10.0
+    for _ in 0..148 {
+        a.ticks(1)
+        low = std.num.min(low, a.s[G0 + 1])
+        assert a.s[G0 + 1] >= 0.079
+    }
+    assert a.s[G0 + 2] < 0.0
+    assert a.s[G0 + 6] > 0.0 && a.s[G0 + 8] == 0.0
+    a.ticks(1)
+    assert a.s[G0 + 6] <= 0.0 && a.s[G0 + 8] == a.s[0]
+}
+
+// A grenade about to burst at (x, z), owned by soldier `owner`.
+fn sim_burst(mut a: SimArena, x: f32, z: f32, owner: u64) {
+    a.s[G0] = x
+    a.s[G0 + 1] = 0.08
+    a.s[G0 + 2] = z
+    a.s[G0 + 6] = 1.0
+    a.s[G0 + 7] = owner.to_f32()
+    a.ticks(1)
+}
+
+test "blast damage falls off with distance and stops at 7 m" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 40.0, true)
+    a.place(6, 1.0, 0.0, true)
+    a.place(7, -4.0, 0.0, true)
+    a.place(8, 0.0, 7.5, true)
+    sim_burst(mut a, 0.0, 0.0, 0)
+    assert a.at(6, 5) == 0.0
+    // 4 m and a bit from the blast: 140 * (1 - d / 7).
+    assert a.at(7, 5) > 40.0 && a.at(7, 5) < 43.0
+    assert a.at(8, 5) == 100.0
+    assert a.at(0, 20) == 1.0 && a.s[3] == 1.0
+}
+
+test "a blast spares teammates, hurts the thrower and stops at cover" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 3.0, 0.0, true)
+    a.place(1, -3.0, 0.0, true)
+    a.place(6, 0.0, 4.0, true)
+    a.prop(0.0, 2.0, 0.6, 9.0, 0.0)
+    sim_burst(mut a, 0.0, 0.0, 0)
+    assert a.at(1, 5) == 100.0
+    assert a.at(0, 5) < 100.0
+    assert a.at(6, 5) == 100.0
+}
+
+test "blowing yourself up is a death but nobody's kill" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.5, 0.0, true)
+    sim_burst(mut a, 0.0, 0.0, 0)
+    assert a.at(0, 5) == 0.0 && a.at(0, 21) == 1.0 && a.at(0, 20) == 0.0
+    assert a.s[3] == 0.0 && a.s[4] == 0.0
+}
+
+// A grenade flying level towards -z, 3 m from a stump 0.8 m tall.
+fn sim_lob(mut a: SimArena, y: f32) {
+    a.prop(0.0, 0.0, 0.55, 0.8, 6.0)
+    a.s[G0] = 0.0
+    a.s[G0 + 1] = y
+    a.s[G0 + 2] = 3.0
+    a.s[G0 + 5] = -0.27
+    a.s[G0 + 6] = 150.0
+    a.ticks(15)
+}
+
+test "a grenade bounces off a stump it meets, and flies over one it clears" {
+    let low: SimArena = sim_arena(0)
+    sim_lob(mut low, 0.6)
+    assert low.s[G0 + 2] > 0.5
+    let high: SimArena = sim_arena(0)
+    sim_lob(mut high, 5.0)
+    assert high.s[G0 + 2] < -0.5
+}
+
+test "wounds close after five seconds without a hit" {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    damage(mut a.s, 0, 0, 30.0)
+    a.ticks(300)
+    assert a.at(0, 5) == 70.0
+    a.ticks(100)
+    assert sim_close(a.at(0, 5), 80.0)
+    a.ticks(400)
+    assert a.at(0, 5) == 100.0
+}
+
+test "the dead take no more damage and score nothing more" {
+    let a: SimArena = sim_duel(10.0)
+    damage(mut a.s, 0, 6, 500.0)
+    damage(mut a.s, 0, 6, 500.0)
+    assert a.at(6, 5) == 0.0 && a.at(6, 21) == 1.0 && a.at(0, 20) == 1.0 && a.s[3] == 1.0
+}
+
+test "respawn comes after 300 ticks, on your own side with a fresh kit" {
+    for i in [0u64, 6] {
+        let a: SimArena = sim_arena(0)
+        a.place(i, 0.0, 0.0, true)
+        a.put(i, 7, 1.0)
+        a.put(i, 9, 1.0)
+        a.put(i, 24, 0.0)
+        damage(mut a.s, i, i, 500.0)
+        a.ticks(299)
+        assert a.at(i, 5) == 0.0
+        a.ticks(1)
+        assert a.at(i, 5) == 100.0 && a.at(i, 7) == 0.0 && a.at(i, 8) == 5.0 && a.at(i, 9) == 12.0 && a.at(i, 24) == 2.0
+        let side: f32 = if i == 0 { a.at(i, 2) } else { -a.at(i, 2) }
+        assert side >= 37.0 && side <= 41.0
+        assert std.f32.abs(a.at(i, 0)) <= 20.0
+    }
+}

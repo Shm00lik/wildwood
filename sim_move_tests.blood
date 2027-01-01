@@ -1,0 +1,230 @@
+namespace shooter
+
+// Movement, stances, jumping and collisions.
+
+fn sim_walker() -> SimArena {
+    let a: SimArena = sim_arena(0)
+    a.place(0, 0.0, 10.0, true)
+    a.hold(0, SIM_IN_FORWARD, 1.0)
+    a
+}
+
+// How far soldier 0 gets in `n` ticks.
+fn sim_travel(mut a: SimArena, n: u64) -> f32 {
+    let x: f32 = a.at(0, 0)
+    let z: f32 = a.at(0, 2)
+    a.ticks(n)
+    std.f32.sqrt((a.at(0, 0) - x) * (a.at(0, 0) - x) + (a.at(0, 2) - z) * (a.at(0, 2) - z))
+}
+
+test "walk, sprint, crouch and aim have their own speeds" {
+    let a: SimArena = sim_walker()
+    assert sim_close(sim_travel(mut a, 100), 7.8)
+    assert sim_close(a.at(0, 19), 4.68)
+    a.hold(0, SIM_IN_SPRINT, 1.0)
+    assert sim_close(sim_travel(mut a, 100), 12.0)
+    a.hold(0, SIM_IN_SPRINT, 0.0)
+    a.hold(0, SIM_IN_AIM, 1.0)
+    assert sim_close(sim_travel(mut a, 100), 4.5)
+    a.hold(0, SIM_IN_CROUCH, 1.0)
+    assert sim_close(sim_travel(mut a, 100), 3.8)
+    assert a.at(0, 18) == 1.0
+}
+
+test "sprint only works going forward, diagonals are no faster" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_STRAFE, 1.0)
+    assert sim_close(sim_travel(mut a, 100), 7.8)
+    a.hold(0, SIM_IN_FORWARD, -1.0)
+    a.hold(0, SIM_IN_STRAFE, 0.0)
+    a.hold(0, SIM_IN_SPRINT, 1.0)
+    assert sim_close(sim_travel(mut a, 100), 7.8)
+}
+
+test "forward and strafe follow the yaw" {
+    let a: SimArena = sim_walker()
+    a.ticks(100)
+    assert sim_close(a.at(0, 0), 0.0) && sim_close(a.at(0, 2), 2.2)
+    a.hold(0, SIM_IN_YAW, PI / 2.0)
+    a.ticks(100)
+    assert sim_close(a.at(0, 0), -7.8) && sim_close(a.at(0, 2), 2.2)
+    a.hold(0, SIM_IN_FORWARD, 0.0)
+    a.hold(0, SIM_IN_STRAFE, 1.0)
+    a.ticks(100)
+    assert sim_close(a.at(0, 0), -7.8) && sim_close(a.at(0, 2), -5.6)
+}
+
+test "a small push moves proportionally less" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_FORWARD, 0.5)
+    assert sim_close(sim_travel(mut a, 100), 3.9)
+}
+
+test "pitch is clamped" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_PITCH, 9.0)
+    a.ticks(1)
+    assert a.at(0, 4) == 1.4
+    a.hold(0, SIM_IN_PITCH, -9.0)
+    a.ticks(1)
+    assert a.at(0, 4) == -1.4
+}
+
+test "a jump rises about 1.2 m and lands, and cannot be repeated in the air" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_FORWARD, 0.0)
+    a.hold(0, SIM_IN_JUMP, 1.0)
+    let top: f32 = 0.0
+    let air: u64 = 0
+    // Held down the whole way up and most of the way down.
+    for _ in 0..32 {
+        a.ticks(1)
+        top = std.num.max(top, a.at(0, 1))
+        if a.at(0, 1) > 0.0 {
+            air += 1
+        }
+    }
+    assert top > 1.1 && top < 1.35
+    assert air == 32
+    a.hold(0, SIM_IN_JUMP, 0.0)
+    a.ticks(10)
+    assert a.at(0, 1) == 0.0 && a.at(0, 17) == 0.0
+}
+
+test "crouching at a sprint slides, then settles into a crouch" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_SPRINT, 1.0)
+    a.ticks(5)
+    a.hold(0, SIM_IN_CROUCH, 1.0)
+    let first: f32 = sim_travel(mut a, 1)
+    assert a.at(0, 18) == 2.0
+    // Faster than a sprint at the start, slowing down.
+    assert first > 0.15
+    assert sim_travel(mut a, 1) < first
+    a.ticks(50)
+    assert a.at(0, 18) == 1.0
+    assert sim_close(sim_travel(mut a, 100), 3.8)
+    a.hold(0, SIM_IN_CROUCH, 0.0)
+    a.ticks(1)
+    assert a.at(0, 18) == 0.0
+}
+
+test "crouching from a walk or a standstill does not slide" {
+    let a: SimArena = sim_walker()
+    a.ticks(5)
+    a.hold(0, SIM_IN_CROUCH, 1.0)
+    a.ticks(1)
+    assert a.at(0, 18) == 1.0
+    let b: SimArena = sim_walker()
+    b.hold(0, SIM_IN_SPRINT, 1.0)
+    b.hold(0, SIM_IN_CROUCH, 1.0)
+    b.ticks(1)
+    assert b.at(0, 18) == 1.0
+}
+
+test "letting go of crouch ends a slide at once" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_SPRINT, 1.0)
+    a.ticks(5)
+    a.hold(0, SIM_IN_CROUCH, 1.0)
+    a.ticks(3)
+    a.hold(0, SIM_IN_CROUCH, 0.0)
+    a.ticks(1)
+    assert a.at(0, 18) == 0.0
+}
+
+test "trunks, boulders and stumps stop you; bushes and ferns do not" {
+    for kind in [0.0f32, 1.0, 2.0, 3.0, 6.0] {
+        let a: SimArena = sim_walker()
+        a.prop(0.0, 5.0, 0.5, 9.0, kind)
+        a.ticks(200)
+        assert sim_close(a.at(0, 2), 5.85)
+    }
+    for kind in [4.0f32, 5.0] {
+        let a: SimArena = sim_walker()
+        a.prop(0.0, 5.0, 0.5, 9.0, kind)
+        a.ticks(100)
+        assert sim_close(a.at(0, 2), 2.2)
+    }
+}
+
+test "a glancing approach slides round a trunk" {
+    let a: SimArena = sim_walker()
+    a.prop(0.3, 5.0, 0.5, 9.0, 0.0)
+    a.ticks(200)
+    assert a.at(0, 2) < 0.0 && a.at(0, 0) < 0.0
+}
+
+test "a jump clears a stump but not a trunk" {
+    for (height, cleared) in [(0.8f32, true), (9.0f32, false)] {
+        let a: SimArena = sim_walker()
+        a.prop(0.0, 7.0, 0.55, height, 6.0)
+        a.ticks(16)
+        a.hold(0, SIM_IN_JUMP, 1.0)
+        a.ticks(1)
+        a.hold(0, SIM_IN_JUMP, 0.0)
+        a.ticks(80)
+        assert (a.at(0, 2) < 5.0) == cleared
+    }
+}
+
+test "the map edge holds on all four sides, even against a trunk on it" {
+    for (yaw, axis, edge) in [(0.0f32, 2u64, -46.0f32), (PI, 2, 46.0), (PI / 2.0, 0, -46.0), (-PI / 2.0, 0, 46.0)] {
+        let a: SimArena = sim_walker()
+        a.hold(0, SIM_IN_YAW, yaw)
+        a.hold(0, SIM_IN_SPRINT, 1.0)
+        a.ticks(600)
+        assert sim_close(a.at(0, axis), edge)
+        a.prop(a.at(0, 0) * 0.995, a.at(0, 2) * 0.995, 0.5, 9.0, 0.0)
+        a.ticks(5)
+        assert std.f32.abs(a.at(0, 0)) <= 46.0 && std.f32.abs(a.at(0, 2)) <= 46.0
+    }
+}
+
+test "water drags, climbing is slower, downhill is faster" {
+    let wet: SimArena = sim_walker()
+    for i in T0..SIM_LEN {
+        wet.s[i] = -2.0
+    }
+    wet.put(0, 1, -2.0)
+    assert sim_close(sim_travel(mut wet, 100), 4.68)
+    for (rise, want_less) in [(0.1f32, true), (-0.1f32, false)] {
+        let a: SimArena = sim_walker()
+        // A slope along the way walked (towards -z).
+        for iz in 0..SIDE {
+            for ix in 0..SIDE {
+                a.s[T0 + iz * SIDE + ix] = (58.0 - iz.to_f32()) * rise
+            }
+        }
+        a.put(0, 1, ground(a.s, 0.0, 10.0))
+        let went: f32 = sim_travel(mut a, 50)
+        assert (went < 3.9 - 0.1) == want_less
+        assert (went > 3.9 + 0.1) != want_less
+        // Feet stay on the slope.
+        assert sim_close(a.at(0, 1), ground(a.s, a.at(0, 0), a.at(0, 2)))
+    }
+}
+
+// Online peers send their own numbers; net.blood only rejects the non-finite ones.
+test "absurdly large inputs from a peer cannot poison a position" {
+    let a: SimArena = sim_walker()
+    a.hold(0, SIM_IN_YAW, PI / 4.0)
+    a.hold(0, SIM_IN_STRAFE, 300000000000000000000000000000000000000.0)
+    a.hold(0, SIM_IN_FORWARD, -300000000000000000000000000000000000000.0)
+    a.ticks(5)
+    assert std.f32.is_finite(a.at(0, 0)) && std.f32.is_finite(a.at(0, 2)) && std.f32.is_finite(a.at(0, 19))
+}
+
+@budget(max_heap_allocs: 0)
+fn sim_frames(mut a: SimArena) {
+    a.ticks(600)
+}
+
+test "a running match allocates nothing per tick" {
+    for mode in 0u32..4u32 {
+        let a: SimArena = SimArena { s: Vec.filled(SIM_LEN, 0.0), input: Vec.filled(144, 0.0) }
+        new_match(mut a.s, 11, 0, mode, 6)
+        sim_frames(mut a)
+        assert a.s[0] == 600.0
+    }
+}
