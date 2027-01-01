@@ -5,7 +5,8 @@ namespace tools.check
 // Run from the game folder: ..\blood.cmd run tools/check.blood
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
-        let copy: str = std.path.join(std.sys.Env.var("TEMP") ?? ".", "shooter-check")
+        let name: str = std.sys.Env.var("SHOOTER_CHECK") ?? "shooter-check"
+        let copy: str = std.path.join(std.sys.Env.var("TEMP") ?? ".", name)
         std.sys.Fs.make_dir_all(copy)?
         // Blank what an earlier run left, so a deleted or renamed source does not linger.
         let old = std.sys.Fs.list(copy)?
